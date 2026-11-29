@@ -267,6 +267,48 @@ class CallHistory extends CallDetailRecordsBase
      */
     public ?string $line = '';
 
+    // ------------------------------------------------------------------
+    // Columns below are inherited from CallDetailRecordsBase. They are
+    // redeclared here so that the new core_cdr_id column lands LAST in the
+    // model's metadata order. Phalcon orders own (child) properties before
+    // inherited ones, so without these redeclarations core_cdr_id would be
+    // placed before src_name/dst_name/... and AdditiveSqliteMigration's
+    // index-by-index check would reject the update as non-additive. The
+    // definitions and order (src_name, dst_name, rec_src_channel,
+    // dtmf_digits) match the live cdr_general columns exactly.
+    // ------------------------------------------------------------------
+
+    /**
+     * @Column(type="string", nullable=true)
+     */
+    public ?string $src_name = '';
+
+    /**
+     * @Column(type="string", nullable=true)
+     */
+    public ?string $dst_name = '';
+
+    /**
+     * @Column(type="string", nullable=true)
+     */
+    public ?string $rec_src_channel = '';
+
+    /**
+     * @Column(type="string", nullable=true)
+     */
+    public ?string $dtmf_digits = '';
+
+    /**
+     * Original Core CDR (CallDetailRecords) id. Used to mint the v3
+     * token-based playback/download URLs (token -> cdr_id -> recordingfile).
+     * NULL  = not yet resolved (pre-feature rows awaiting backfill);
+     * 0     = looked up but absent in Core CDR (e.g. pruned by retention);
+     * >0    = live Core CDR id.
+     * Must remain the LAST column so the additive schema migration can append it.
+     * @Column(type="integer", nullable=true)
+     */
+    public $core_cdr_id = null;
+
     /**
      * Переопределяем find() для обхода проблемы с makeBeforeEnableTest().
      *

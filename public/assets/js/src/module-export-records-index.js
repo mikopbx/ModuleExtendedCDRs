@@ -914,32 +914,33 @@ const ModuleExtendedCDRs = {
 		data[4].forEach((record, i) => {
 			let srcAudio = '';
 			let srcDownloadAudio = '';
-			if (!(record.recordingfile === undefined || record.recordingfile === null || record.recordingfile.length === 0)) {
-				// Use real file extension from the recording file path for download name.
-				const recordFileUri = encodeURIComponent(record.recordingfile);
-				const fileNameFromPath = (record.recordingfile.split(/[\\/]/).pop() || '').split('?')[0].split('#')[0];
+			// Recordings stream through Core's v3 token-guarded endpoints. The backend
+			// mints a short-lived token per row (1h Redis TTL, reusable until it expires)
+			// and returns playback_url / download_url
+			// (/pbxcore/api/v3/cdr:playback|:download?token=...). The legacy v2 view path
+			// is blocked (GHSA-29cw-5q24-xq86 / GHSA-v6rc-m82g-g2hx -> 444) and v3 view=
+			// is localhost-only, so token URLs are the only ones a browser <audio> can use.
+			// They are empty when the row has no recording or no resolvable Core CDR id
+			// (pre-feature/pruned); the player then stays inert, as before.
+			if (record.playback_url && record.playback_url.length > 0) {
+				srcAudio = record.playback_url;
+				// Friendly download filename derived from the recording file extension.
+				const fileNameFromPath = ((record.recordingfile || '').split(/[\\/]/).pop() || '').split('?')[0].split('#')[0];
 				const extMatch = fileNameFromPath.match(/\.([a-zA-Z0-9]+)$/);
 				const fileExt = (extMatch && extMatch[1]) ? extMatch[1].toLowerCase() : 'mp3';
-
 				let downloadFileName = record.prettyFilename || 'record';
 				if (!downloadFileName.toLowerCase().endsWith(`.${fileExt}`)) {
 					downloadFileName += `.${fileExt}`;
 				}
-				const recordFileName = encodeURIComponent(downloadFileName);
-				srcAudio = `/pbxcore/api/cdr/v2/playback?view=${recordFileUri}`;
-				srcDownloadAudio = `/pbxcore/api/cdr/v2/playback?view=${recordFileUri}&download=1&filename=${recordFileName}`;
+				const downloadUrl = record.download_url || '';
+				const sep = downloadUrl.includes('?') ? '&' : '?';
+				srcDownloadAudio = `${downloadUrl}${sep}filename=${encodeURIComponent(downloadFileName)}`;
 			}
 
-			htmlPlayer +=`
-			<tr id="${record.id}" data-row-id="${id}-detailed" class="warning detailed odd shown" role="row">
-				<td></td>
-				<td class="right aligned">${record.start}</td>
-				<td data-phone="${record.src_num}" class="right aligned need-update">${record.src_num}</td>
-			   	<td data-phone="${record.dst_num}" class="left aligned need-update">${record.dst_num}</td>
-				<td class="right aligned">			
-				</td>
-				<td class="right aligned">${record.waitTime}</td>
-				<td class="right aligned" style="padding-right: 3px">
+			// Render the player only when there is a usable token URL; otherwise show just the
+			// duration. A dead player (and an <audio src=""> that resolves to the page URL) is
+			// avoided, and new CDRPlayer() is skipped for rows without an audio element.
+			const playerCellInner = (srcAudio.length > 0) ? `
 				  <div class="ui horizontal list" style="width: 100%; display: flex; align-items: center;">
 					<div class="item">
 					  <i class="ui icon play"></i>
@@ -952,7 +953,18 @@ const ModuleExtendedCDRs = {
 					  <i class="ui icon download" data-value="${srcDownloadAudio}" onclick="ModuleExtendedCDRs.audioPlayHandler(event)"></i>
 					</div>
 				  </div>
-				  <audio preload="metadata" id="audio-player-${record.id}" src="${srcAudio}" onplay="ModuleExtendedCDRs.audioPlayHandler(event)"></audio>
+				  <audio preload="metadata" id="audio-player-${record.id}" src="${srcAudio}" onplay="ModuleExtendedCDRs.audioPlayHandler(event)"></audio>` : `<span>${record.billsec}</span>`;
+
+			htmlPlayer +=`
+			<tr id="${record.id}" data-row-id="${id}-detailed" class="warning detailed odd shown" role="row">
+				<td></td>
+				<td class="right aligned">${record.start}</td>
+				<td data-phone="${record.src_num}" class="right aligned need-update">${record.src_num}</td>
+			   	<td data-phone="${record.dst_num}" class="left aligned need-update">${record.dst_num}</td>
+				<td class="right aligned">			
+				</td>
+				<td class="right aligned">${record.waitTime}</td>
+				<td class="right aligned" style="padding-right: 3px">${playerCellInner}
 				</td>
 				<td class="right aligned" data-state-index="${record.stateCallIndex}">${record.stateCall}</td>
 			</tr>`
@@ -1251,7 +1263,10 @@ const ModuleExtendedCDRs = {
 						tr.addClass('shown');
 						$('tr[data-row-id="'+tr.attr('id')+'-detailed"').each((index, playerRow) => {
 							const id = $(playerRow).attr('id');
-							return new CDRPlayer(id);
+							// Rows without a recording have no <audio> element; CDRPlayer would throw.
+							if (document.getElementById(`audio-player-${id}`)) {
+								new CDRPlayer(id);
+							}
 						});
 						Extensions.updatePhonesRepresent('need-update');
 

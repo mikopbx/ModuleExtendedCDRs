@@ -190,7 +190,7 @@ class GetReport
      * @param int|null $limit
      * @return stdClass
      */
-    public function history(string $searchPhrase = '', ?int $offset = null, ?int $limit = null, bool $includeStatistics = true): stdClass
+    public function history(string $searchPhrase = '', ?int $offset = null, ?int $limit = null, bool $includeStatistics = true, bool $mintPlayback = false): stdClass
     {
         $tmpSearchPhrase = json_decode($searchPhrase, true);
         $minBilSec  = (int)($tmpSearchPhrase['minBilSec']??0);
@@ -272,7 +272,7 @@ class GetReport
         if (count($arrIDS) === 1) {
             $parameters = [
                 'conditions' => 'linkedid = :ids:',
-                'columns' => 'id,disposition,start,answer,endtime,src_num,dst_num,billsec,recordingfile,did,dst_chan,linkedid,is_app,verbose_call_id,typeCall,waitTime,line,stateCall,UNIQUEID',
+                'columns' => 'id,disposition,start,answer,endtime,src_num,dst_num,billsec,recordingfile,did,dst_chan,linkedid,is_app,verbose_call_id,typeCall,waitTime,line,stateCall,UNIQUEID,core_cdr_id',
                 'bind' => [
                     'ids' => $arrIDS[0],
                 ],
@@ -281,7 +281,7 @@ class GetReport
         } else {
             $parameters = [
                 'conditions' => 'linkedid IN ({ids:array})',
-                'columns' => 'id,disposition,start,answer,endtime,src_num,dst_num,billsec,recordingfile,did,dst_chan,linkedid,is_app,verbose_call_id,typeCall,waitTime,line,stateCall,UNIQUEID',
+                'columns' => 'id,disposition,start,answer,endtime,src_num,dst_num,billsec,recordingfile,did,dst_chan,linkedid,is_app,verbose_call_id,typeCall,waitTime,line,stateCall,UNIQUEID,core_cdr_id',
                 'bind' => [
                     'ids' => $arrIDS,
                 ],
@@ -292,11 +292,11 @@ class GetReport
         // Apply the same employee/answer restriction to details and archive candidates.
         $this->addEmployeeConversationConditions($parameters, $conversationEmployees);
         $selectedRecords = $this->selectCDRRecordsWithFilters($parameters);
-        $view->data = $this->prepareCdrData($selectedRecords);
+        $view->data = $this->prepareCdrData($selectedRecords, $mintPlayback);
         return $view;
     }
 
-    private function prepareCdrData($selectedRecords):array
+    private function prepareCdrData($selectedRecords, bool $mintPlayback = false):array
     {
         $arrCdr = [];
         $objectLinkedCallRecord = (object)[
@@ -437,6 +437,18 @@ class GetReport
                 $formattedDate = date('Y-m-d-H_i', strtotime($linkedRecord->start));
                 $uid = str_replace('mikopbx-', '', $linkedRecord->linkedid);
                 $prettyFilename = "$uid-$formattedDate-$record->src_num-$record->dst_num-$record->id";
+                // Recordings are played/downloaded via Core's v3 token-guarded endpoints
+                // (the legacy v2 path serves only /media/). Mint a token from the stored
+                // Core CDR id; if none (NULL/0 = pre-feature or pruned from Core CDR) or
+                // Redis is unavailable, leave the URLs empty and the UI hides the player.
+                // Mint only for the interactive, paginated admin table ($mintPlayback).
+                // Exports (PDF/XLSX/JSON) and aggregate reports run history over the whole
+                // range without pagination; minting there would flood Redis with per-row
+                // tokens that those formats never use.
+                $coreCdrId = (int)($record->core_cdr_id ?? 0);
+                $playbackUrls = ($mintPlayback && !empty($record->recordingfile) && php_sapi_name() !== 'cli')
+                    ? PlaybackToken::urlsFor($coreCdrId)
+                    : null;
                 $linkedRecord->answered[] = [
                     'id' => $record->id,
                     'start' => date('d-m-Y H:i:s', strtotime($record->start)),
@@ -452,6 +464,9 @@ class GetReport
                     'stateCall' => $statsCall[$record->stateCall],
                     'stateCallIndex' => $record->stateCall,
                     'uid' => $record->UNIQUEID,
+                    'core_cdr_id' => $coreCdrId,
+                    'playback_url' => $playbackUrls['playback_url'] ?? '',
+                    'download_url' => $playbackUrls['download_url'] ?? '',
                 ];
             } else {
                 $waitTime = strtotime($record->endtime) - strtotime($record->start);

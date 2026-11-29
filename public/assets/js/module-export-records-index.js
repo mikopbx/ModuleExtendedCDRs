@@ -6,7 +6,7 @@ function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" 
 function _toPrimitive(t, r) { if ("object" != _typeof(t) || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != _typeof(i)) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
 function _slicedToArray(r, e) { return _arrayWithHoles(r) || _iterableToArrayLimit(r, e) || _unsupportedIterableToArray(r, e) || _nonIterableRest(); }
 function _nonIterableRest() { throw new TypeError("Invalid attempt to destructure non-iterable instance.\nIn order to be iterable, non-array objects must have a [Symbol.iterator]() method."); }
-function _iterableToArrayLimit(r, l) { var t = null == r ? null : "undefined" != typeof Symbol && r[Symbol.iterator] || r["@@iterator"]; if (null != t) { var e, n, i, u, a = [], f = !0, o = !1; try { if (i = (t = t.call(r)).next, 0 === l) { if (Object(t) !== t) return; f = !1; } else for (; !(f = (e = i.call(t)).done) && (a.push(e.value), a.length !== l); f = !0); } catch (r) { o = !0, n = r; } finally { try { if (!f && null != t["return"] && (u = t["return"](), Object(u) !== u)) return; } finally { if (o) throw n; } } return a; } }
+function _iterableToArrayLimit(r, l) { var t = null == r ? null : "undefined" != typeof Symbol && r[Symbol.iterator] || r["@@iterator"]; if (null != t) { var e, n, i, u, a = [], f = !0, o = !1; try { if (i = (t = t.call(r)).next, 0 === l) { if (Object(t) !== t) return; f = !1; } else for (; !(f = (e = i.call(t)).done) && (a.push(e.value), a.length !== l); f = !0); } catch (r) { o = !0, n = r; } finally { try { if (!f && null != t.return && (u = t.return(), Object(u) !== u)) return; } finally { if (o) throw n; } } return a; } }
 function _arrayWithHoles(r) { if (Array.isArray(r)) return r; }
 function _toConsumableArray(r) { return _arrayWithoutHoles(r) || _iterableToArray(r) || _unsupportedIterableToArray(r) || _nonIterableSpread(); }
 function _nonIterableSpread() { throw new TypeError("Invalid attempt to spread non-iterable instance.\nIn order to be iterable, non-array objects must have a [Symbol.iterator]() method."); }
@@ -562,7 +562,7 @@ var ModuleExtendedCDRs = {
       var parentTitle = $(this).parent().find('div.content').text().trim();
       var html = "<i class=\"small star outline yellow icon\" style=\"display: none;padding-top: 3px\"></i>\n<i class=\"small edit outline icon\" style=\"padding-top: 3px\"></i>\n<i class=\"small trash alternate outline outline red icon\" style=\"padding-top: 3px\"></i>\n<div class=\"content\">\n\t<div class=\"title\">".concat(parentTitle, " (").concat(timestamp, ")</div>\n\t<div class=\"ui mini input fluid hidden\" style=\"display: none;\">\n\t  <input type=\"text\" value=\"").concat(parentTitle, " (").concat(timestamp, ")\">\n\t</div>\n</div>");
       var newItem = $('<a>', {
-        "class": 'item',
+        class: 'item',
         html: html,
         'data-report-id': reportId,
         'data-is-main': '0',
@@ -876,21 +876,34 @@ var ModuleExtendedCDRs = {
     data[4].forEach(function (record, i) {
       var srcAudio = '';
       var srcDownloadAudio = '';
-      if (!(record.recordingfile === undefined || record.recordingfile === null || record.recordingfile.length === 0)) {
-        // Use real file extension from the recording file path for download name.
-        var recordFileUri = encodeURIComponent(record.recordingfile);
-        var fileNameFromPath = (record.recordingfile.split(/[\\/]/).pop() || '').split('?')[0].split('#')[0];
+      // Recordings stream through Core's v3 token-guarded endpoints. The backend
+      // mints a short-lived token per row (1h Redis TTL, reusable until it expires)
+      // and returns playback_url / download_url
+      // (/pbxcore/api/v3/cdr:playback|:download?token=...). The legacy v2 view path
+      // is blocked (GHSA-29cw-5q24-xq86 / GHSA-v6rc-m82g-g2hx -> 444) and v3 view=
+      // is localhost-only, so token URLs are the only ones a browser <audio> can use.
+      // They are empty when the row has no recording or no resolvable Core CDR id
+      // (pre-feature/pruned); the player then stays inert, as before.
+      if (record.playback_url && record.playback_url.length > 0) {
+        srcAudio = record.playback_url;
+        // Friendly download filename derived from the recording file extension.
+        var fileNameFromPath = ((record.recordingfile || '').split(/[\\/]/).pop() || '').split('?')[0].split('#')[0];
         var extMatch = fileNameFromPath.match(/\.([a-zA-Z0-9]+)$/);
         var fileExt = extMatch && extMatch[1] ? extMatch[1].toLowerCase() : 'mp3';
         var downloadFileName = record.prettyFilename || 'record';
         if (!downloadFileName.toLowerCase().endsWith(".".concat(fileExt))) {
           downloadFileName += ".".concat(fileExt);
         }
-        var recordFileName = encodeURIComponent(downloadFileName);
-        srcAudio = "/pbxcore/api/cdr/v2/playback?view=".concat(recordFileUri);
-        srcDownloadAudio = "/pbxcore/api/cdr/v2/playback?view=".concat(recordFileUri, "&download=1&filename=").concat(recordFileName);
+        var downloadUrl = record.download_url || '';
+        var sep = downloadUrl.includes('?') ? '&' : '?';
+        srcDownloadAudio = "".concat(downloadUrl).concat(sep, "filename=").concat(encodeURIComponent(downloadFileName));
       }
-      htmlPlayer += "\n\t\t\t<tr id=\"".concat(record.id, "\" data-row-id=\"").concat(id, "-detailed\" class=\"warning detailed odd shown\" role=\"row\">\n\t\t\t\t<td></td>\n\t\t\t\t<td class=\"right aligned\">").concat(record.start, "</td>\n\t\t\t\t<td data-phone=\"").concat(record.src_num, "\" class=\"right aligned need-update\">").concat(record.src_num, "</td>\n\t\t\t   \t<td data-phone=\"").concat(record.dst_num, "\" class=\"left aligned need-update\">").concat(record.dst_num, "</td>\n\t\t\t\t<td class=\"right aligned\">\t\t\t\n\t\t\t\t</td>\n\t\t\t\t<td class=\"right aligned\">").concat(record.waitTime, "</td>\n\t\t\t\t<td class=\"right aligned\" style=\"padding-right: 3px\">\n\t\t\t\t  <div class=\"ui horizontal list\" style=\"width: 100%; display: flex; align-items: center;\">\n\t\t\t\t\t<div class=\"item\">\n\t\t\t\t\t  <i class=\"ui icon play\"></i>\n\t\t\t\t\t</div>\n\t\t\t\t\t<div class=\"item\" style=\"margin-left:0; flex-grow: 1;\">\n\t\t\t\t\t  <div class=\"ui range cdr-player\" data-value=\"").concat(record.id, "\"></div>\n\t\t\t\t\t</div>\n\t\t\t\t\t<div class=\"item\">\n\t\t\t\t\t  ").concat(record.billsec, "\n\t\t\t\t\t  <i class=\"ui icon download\" data-value=\"").concat(srcDownloadAudio, "\" onclick=\"ModuleExtendedCDRs.audioPlayHandler(event)\"></i>\n\t\t\t\t\t</div>\n\t\t\t\t  </div>\n\t\t\t\t  <audio preload=\"metadata\" id=\"audio-player-").concat(record.id, "\" src=\"").concat(srcAudio, "\" onplay=\"ModuleExtendedCDRs.audioPlayHandler(event)\"></audio>\n\t\t\t\t</td>\n\t\t\t\t<td class=\"right aligned\" data-state-index=\"").concat(record.stateCallIndex, "\">").concat(record.stateCall, "</td>\n\t\t\t</tr>");
+
+      // Render the player only when there is a usable token URL; otherwise show just the
+      // duration. A dead player (and an <audio src=""> that resolves to the page URL) is
+      // avoided, and new CDRPlayer() is skipped for rows without an audio element.
+      var playerCellInner = srcAudio.length > 0 ? "\n\t\t\t\t  <div class=\"ui horizontal list\" style=\"width: 100%; display: flex; align-items: center;\">\n\t\t\t\t\t<div class=\"item\">\n\t\t\t\t\t  <i class=\"ui icon play\"></i>\n\t\t\t\t\t</div>\n\t\t\t\t\t<div class=\"item\" style=\"margin-left:0; flex-grow: 1;\">\n\t\t\t\t\t  <div class=\"ui range cdr-player\" data-value=\"".concat(record.id, "\"></div>\n\t\t\t\t\t</div>\n\t\t\t\t\t<div class=\"item\">\n\t\t\t\t\t  ").concat(record.billsec, "\n\t\t\t\t\t  <i class=\"ui icon download\" data-value=\"").concat(srcDownloadAudio, "\" onclick=\"ModuleExtendedCDRs.audioPlayHandler(event)\"></i>\n\t\t\t\t\t</div>\n\t\t\t\t  </div>\n\t\t\t\t  <audio preload=\"metadata\" id=\"audio-player-").concat(record.id, "\" src=\"").concat(srcAudio, "\" onplay=\"ModuleExtendedCDRs.audioPlayHandler(event)\"></audio>") : "<span>".concat(record.billsec, "</span>");
+      htmlPlayer += "\n\t\t\t<tr id=\"".concat(record.id, "\" data-row-id=\"").concat(id, "-detailed\" class=\"warning detailed odd shown\" role=\"row\">\n\t\t\t\t<td></td>\n\t\t\t\t<td class=\"right aligned\">").concat(record.start, "</td>\n\t\t\t\t<td data-phone=\"").concat(record.src_num, "\" class=\"right aligned need-update\">").concat(record.src_num, "</td>\n\t\t\t   \t<td data-phone=\"").concat(record.dst_num, "\" class=\"left aligned need-update\">").concat(record.dst_num, "</td>\n\t\t\t\t<td class=\"right aligned\">\t\t\t\n\t\t\t\t</td>\n\t\t\t\t<td class=\"right aligned\">").concat(record.waitTime, "</td>\n\t\t\t\t<td class=\"right aligned\" style=\"padding-right: 3px\">").concat(playerCellInner, "\n\t\t\t\t</td>\n\t\t\t\t<td class=\"right aligned\" data-state-index=\"").concat(record.stateCallIndex, "\">").concat(record.stateCall, "</td>\n\t\t\t</tr>");
     });
     return htmlPlayer;
   },
@@ -1140,7 +1153,10 @@ var ModuleExtendedCDRs = {
             tr.addClass('shown');
             $('tr[data-row-id="' + tr.attr('id') + '-detailed"').each(function (index, playerRow) {
               var id = $(playerRow).attr('id');
-              return new CDRPlayer(id);
+              // Rows without a recording have no <audio> element; CDRPlayer would throw.
+              if (document.getElementById("audio-player-".concat(id))) {
+                new CDRPlayer(id);
+              }
             });
             Extensions.updatePhonesRepresent('need-update');
             listenedIDs.forEach(function (id) {
@@ -1335,7 +1351,7 @@ var ModuleExtendedCDRs = {
       link.click();
       link.remove();
       URL.revokeObjectURL(blobUrl);
-    })["catch"](function (error) {
+    }).catch(function (error) {
       console.error('Authenticated download failed', error);
     });
   },
@@ -1412,7 +1428,7 @@ var ModuleExtendedCDRs = {
     // Reserve synchronously, before any request or repeated click can run.
     this.archiveRequest = Promise.resolve().then(function () {
       return _this.archiveApi('archiveJobs', _this.getSearchText());
-    }).then(_poll)["catch"](function (error) {
+    }).then(_poll).catch(function (error) {
       var key = {
         archive_has_no_valid_entries: 'Empty',
         archive_too_large: 'Large',
@@ -1590,5 +1606,4 @@ var ModuleExtendedCDRs = {
 $(document).ready(function () {
   window[className].initialize();
 });
-
 //# sourceMappingURL=module-export-records-index.js.map

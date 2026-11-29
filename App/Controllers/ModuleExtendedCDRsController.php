@@ -630,7 +630,8 @@ class ModuleExtendedCDRsController extends BaseController
         $length           = is_numeric($this->request->get('length'))?(int)$this->request->get('length'):null;
 
         $gr = new GetReport();
-        $view = $gr->history($searchPhrase['value']??'',  $this->request->get('start'), $length);
+        // Last arg: mint v3 playback tokens — only here, the paginated interactive table.
+        $view = $gr->history($searchPhrase['value']??'',  $this->request->get('start'), $length, true, true);
         foreach ($view as $key => $value) {
             $this->view->$key = $value;
         }
