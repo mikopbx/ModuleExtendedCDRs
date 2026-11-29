@@ -66,6 +66,13 @@ class ConnectorDB extends WorkerBase
     private int $lastSyncTime = 0;
     private int $nextSyncDelay = SyncPolicy::NORMAL_DELAY_SECONDS;
     private bool $catchUpMode = false;
+    /** One-time backfill of core_cdr_id for history loaded before that column existed. */
+    private bool $backfillComplete = false;
+    /** Monotonic id cursor so each row is scanned once overall (persisted across restarts). */
+    private int $backfillCursor = 0;
+    private bool $backfillCursorLoaded = false;
+    private const CORE_ID_BACKFILL_BATCH = 300;
+    private const CORE_ID_BACKFILL_CURSOR_KEY = 'coreCdrBackfillCursor';
     private Mp3TagService $mp3TagService;
 
     /** @var string[] Кэш списка "раздутых" linkedid, исключённых из синхронизации. */
@@ -139,6 +146,7 @@ class ConnectorDB extends WorkerBase
             try {
                 $this->syncCdrData(true);
                 $this->pruneOversizedLinkedIds();
+                $this->backfillCoreCdrIds();
             }catch (Throwable $exception){
                 $this->logger->writeError(
                     "Throwable:" . $exception->getMessage()
@@ -403,6 +411,115 @@ class ConnectorDB extends WorkerBase
      * @param bool $force
      * @return void
      */
+    /**
+     * Incrementally backfills core_cdr_id for history rows that were loaded before
+     * the column existed. Runs one bounded batch per worker cycle so memory and DB
+     * locks stay small. Only rows with a recording need it. Rows whose UNIQUEID is no
+     * longer present in Core CDR get the sentinel 0 (resolved-but-absent) so they are
+     * not retried forever. Fully drained once no NULL-with-recording rows remain.
+     */
+    private function backfillCoreCdrIds(): void
+    {
+        if ($this->backfillComplete) {
+            return;
+        }
+        if (!$this->backfillCursorLoaded) {
+            $this->backfillCursor = (int)(CacheManager::getCacheData(self::CORE_ID_BACKFILL_CURSOR_KEY)['cursor'] ?? 0);
+            $this->backfillCursorLoaded = true;
+        }
+        try {
+            // Ascending by id + id>cursor: unresolved rows are the old (low-id) ones, so each
+            // row is examined once over the whole drain instead of rescanning the growing
+            // non-NULL prefix every cycle (which would be O(N^2) on a large history).
+            $rows = CallHistory::find([
+                'core_cdr_id IS NULL AND recordingfile IS NOT NULL AND recordingfile <> \'\' AND id > :cursor:',
+                'bind'    => ['cursor' => $this->backfillCursor],
+                'columns' => 'id,UNIQUEID,recordingfile',
+                'order'   => 'id ASC',
+                'limit'   => self::CORE_ID_BACKFILL_BATCH,
+            ])->toArray();
+
+            if (empty($rows)) {
+                $this->backfillComplete = true;
+                $this->logger->writeInfo('core_cdr_id backfill complete');
+                return;
+            }
+
+            $uniqueIds = array_values(array_filter(array_unique(array_column($rows, 'UNIQUEID'))));
+            $requestOk = null;
+            // No 'limit': UNIQUEID is not unique in Core CDR (several legs per channel), so a
+            // capped IN() could drop present ids and mislabel them absent.
+            $coreRows = empty($uniqueIds) ? [] : HistoryParser::getCdr([
+                'UNIQUEID IN ({ids:array})',
+                'bind'    => ['ids' => $uniqueIds],
+                'columns' => 'id,UNIQUEID,recordingfile',
+            ], $requestOk);
+
+            // getCdr() is a beanstalk round-trip to Core and returns [] both for "no match"
+            // and for a timeout/unready worker. Writing sentinel 0 on the latter would hide
+            // valid recordings forever, so only proceed when the source actually answered.
+            if (!empty($uniqueIds) && $requestOk !== true) {
+                $this->logger->writeInfo('core_cdr_id backfill: Core CDR source not ready, retry next cycle');
+                return;
+            }
+
+            // UNIQUEID is not unique in Core CDR (several legs per channel). Index by
+            // UNIQUEID and, within it, by recordingfile so a backfilled row can be matched to
+            // the exact leg that owns its recording instead of an arbitrary (last) leg; keep
+            // 'any' as a fallback when the stored path does not match any leg verbatim.
+            $map = [];
+            foreach ($coreRows as $coreRow) {
+                $uid = $coreRow['UNIQUEID'] ?? '';
+                if ($uid === '') {
+                    continue;
+                }
+                $map[$uid]['byFile'][(string)($coreRow['recordingfile'] ?? '')] = (int)$coreRow['id'];
+                if (!isset($map[$uid]['any'])) {
+                    $map[$uid]['any'] = (int)$coreRow['id'];
+                }
+            }
+
+            if (!$this->di->has(CdrDbProvider::SERVICE_NAME)) {
+                $this->di->register(new CdrDbProvider());
+            }
+            $db = $this->di->getShared(CdrDbProvider::SERVICE_NAME);
+            // Shared read/write SQLite connection: wait instead of failing immediately when a
+            // web reader holds the lock (the migration sets the same timeout on its own handle).
+            $db->execute('PRAGMA busy_timeout=5000');
+            $matched = 0;
+            $db->begin();
+            try {
+                foreach ($rows as $row) {
+                    $uid = $row['UNIQUEID'] ?? '';
+                    $recFile = (string)($row['recordingfile'] ?? '');
+                    // Prefer the leg whose recordingfile matches this row exactly; fall back to
+                    // any leg for this UNIQUEID. Else 0 = looked up and confirmed absent (source
+                    // answered); such rows drop out of the NULL filter and are not retried.
+                    $coreId = 0;
+                    if ($uid !== '' && isset($map[$uid])) {
+                        $coreId = $map[$uid]['byFile'][$recFile] ?? $map[$uid]['any'];
+                    }
+                    if ($coreId > 0) {
+                        $matched++;
+                    }
+                    $db->execute('UPDATE cdr_general SET core_cdr_id = ? WHERE id = ?', [$coreId, (int)$row['id']]);
+                }
+                $db->commit();
+            } catch (Throwable $e) {
+                if ($db->isUnderTransaction()) {
+                    $db->rollback();
+                }
+                throw $e;
+            }
+
+            $this->backfillCursor = (int)max(array_column($rows, 'id'));
+            CacheManager::setCacheData(self::CORE_ID_BACKFILL_CURSOR_KEY, ['cursor' => $this->backfillCursor], 2592000);
+            $this->logger->writeInfo('core_cdr_id backfill batch: ' . count($rows) . ' rows, matched ' . $matched . ', cursor ' . $this->backfillCursor);
+        } catch (Throwable $e) {
+            $this->logger->writeError('core_cdr_id backfill error: ' . $e->getMessage());
+        }
+    }
+
     public function syncCdrData(bool $force = false):void
     {
         if($force === false && time() - $this->lastSyncTime < 10){
@@ -588,6 +705,15 @@ class ConnectorDB extends WorkerBase
                         continue;
                     }
                     $dbData->$key = $value;
+                }
+
+                // Preserve the original Core CDR id (source primary key, also used as
+                // the sync offset). It is required to mint v3 token-based playback URLs
+                // (token -> cdr_id -> CallDetailRecords::findFirst). The generic copy
+                // above skips it because the source key is 'id', not 'core_cdr_id'.
+                $coreId = (int)($row['id'] ?? 0);
+                if ($coreId > 0) {
+                    $dbData->core_cdr_id = $coreId;
                 }
 
                 $start = microtime(true);
