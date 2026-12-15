@@ -215,6 +215,9 @@
      </div>
 
      <div id="OutgoingEmployeeCalls-table-div">
+         {% if aclDenied is defined and aclDenied %}
+         <div class="ui warning message"><i class="lock icon"></i>{{ t._('repModuleExtendedCDRs_AclDenied') }}</div>
+         {% endif %}
          <table id="OutgoingEmployeeCalls-table" data-report-name="OutgoingEmployeeCalls" class="ui small very compact single line unstackable celled striped table ">
              <thead>
              <tr>
@@ -259,6 +262,9 @@
 
      <br>
      <div id="CallDetails-table-div">
+         {% if aclDenied is defined and aclDenied %}
+         <div class="ui warning message"><i class="lock icon"></i>{{ t._('repModuleExtendedCDRs_AclDenied') }}</div>
+         {% endif %}
 
          <table id="CallDetails-table" data-report-name="CallDetails" class="ui small very compact single line unstackable table ">
              <thead>

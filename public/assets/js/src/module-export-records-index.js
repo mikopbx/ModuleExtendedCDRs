@@ -1479,6 +1479,7 @@ const ModuleExtendedCDRs = {
 			Queued: 'Waiting to prepare archive…',
 			Progress: 'Preparing archive: {done} of {total} recordings',
 			Started: 'Archive handed to the browser for download.',
+			Missing: 'Archive handed to the browser. Unavailable recordings: {missing}.',
 			Error: 'Could not prepare the archive. Please try again.',
 			Empty: 'No available recordings match the selected filters.',
 			Large: 'Too many recordings. Select a shorter period.',
@@ -1521,7 +1522,13 @@ const ModuleExtendedCDRs = {
 		const poll = job => {
 			if (job.state === 'ready') {
 				this.transferRecordingArchive(job);
-				this.archiveMessage(this.archiveText('Started'));
+				// Tell the user how many recordings of the selection could not be packed
+				// (deleted from the PBX, or not available from external storage).
+				if (job.missing > 0) {
+					this.archiveMessage(this.archiveText('Missing').replace('{missing}', job.missing), true);
+				} else {
+					this.archiveMessage(this.archiveText('Started'));
+				}
 				// Keep a cached response from turning a double click into two native transfers.
 				return new Promise(resolve => setTimeout(resolve, 1000));
 			}

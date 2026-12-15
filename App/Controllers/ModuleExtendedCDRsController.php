@@ -7,18 +7,15 @@
  */
 namespace Modules\ModuleExtendedCDRs\App\Controllers;
 use MikoPBX\AdminCabinet\Controllers\BaseController;
-use MikoPBX\AdminCabinet\Controllers\SessionController;
 use MikoPBX\Common\Models\CallQueues;
 use MikoPBX\Common\Models\Extensions;
 use MikoPBX\Common\Models\Sip;
-use MikoPBX\Common\Providers\PBXConfModulesProvider;
-use MikoPBX\Common\Providers\SessionProvider;
 use MikoPBX\Core\System\Util;
-use MikoPBX\Modules\Config\CDRConfigInterface;
 use MikoPBX\Modules\PbxExtensionUtils;
 use Modules\ModuleExtendedCDRs\App\Forms\ModuleExtendedCDRsForm;
 use Modules\ModuleExtendedCDRs\bin\ConnectorDB;
 use Modules\ModuleExtendedCDRs\Lib\AclContext;
+use Modules\ModuleExtendedCDRs\Lib\AclScope;
 use Modules\ModuleExtendedCDRs\Lib\CacheManager;
 use Modules\ModuleExtendedCDRs\Lib\GetReport;
 use Modules\ModuleExtendedCDRs\Lib\HistoryParser;
@@ -158,20 +155,16 @@ class ModuleExtendedCDRsController extends BaseController
         if(class_exists('\Modules\ModuleUsersGroups\Models\UsersGroups')){
             $this->view->groups = UsersGroups::find(['columns' => ['id', 'name']])->toArray();
         }
-        $filterNumbers = [];
-        PBXConfModulesProvider::hookModulesMethod(CDRConfigInterface::APPLY_ACL_FILTERS_TO_CDR_QUERY, [&$filterNumbers, AclContext::fromWebSession()]);
-        $filteredExtensions = $filterNumbers['bind']['filteredExtensions']??[];
-        if(!empty($filteredExtensions)){
-            $filterUsers = [
-                "number IN ({filteredExtensions:array}) AND type = 'SIP'",
-                'columns' => ['number', 'callerid', 'userid'],
-                'bind' => ['filteredExtensions' => $filteredExtensions],
-                'order' => 'number'
-            ];
-            $this->view->users  = Extensions::find($filterUsers)->toArray();
-        }else{
-            $this->view->users  = Extensions::find(["type = 'SIP'", 'order' => 'number DESC', 'columns' => ['number', 'callerid', 'userid']])->toArray();
-        }
+        // Employee list follows the user's ACL scope: allow-list, everybody except the
+        // excluded employees, or nobody at all.
+        $aclScope = AclScope::resolveWeb(AclContext::fromWebSession());
+        $filterUsers = [
+            "type = 'SIP'",
+            'columns' => ['number', 'callerid', 'userid'],
+            'order' => $aclScope->mode() === AclScope::MODE_ALLOW ? 'number' : 'number DESC',
+        ];
+        $this->view->users     = Extensions::find($aclScope->applyToStaffQuery($filterUsers))->toArray();
+        $this->view->aclDenied = $aclScope->deniesEverything();
         $this->view->rules = ExportRules::find()->toArray();
 
         $searchSettings = [];
@@ -317,21 +310,27 @@ class ModuleExtendedCDRsController extends BaseController
             'username' => '',
         ];
 
-        if(PbxExtensionUtils::isEnabled('ModuleUsersUI')){
-            $session = $this->getDI()->get(SessionProvider::SERVICE_NAME)->get(SessionController::SESSION_ID);
-            $roleId  = str_replace(Constants::MODULE_ROLE_PREFIX,'', $session[SessionController::ROLE]??'');
+        // The admin cabinet is JWT-based: role and login come from the token, not from the PHP
+        // session (which is empty there). Reading the session made every user "userId 0 / full
+        // access": all users shared one set of report variants and saw the scheduled-report block.
+        $identity = AclContext::currentIdentity();
+        $role     = (string)($identity['role'] ?? '');
+        if(PbxExtensionUtils::isEnabled('ModuleUsersUI') && strpos($role, Constants::MODULE_ROLE_PREFIX) === 0){
+            $roleId  = substr($role, strlen(Constants::MODULE_ROLE_PREFIX));
 
             $accessData->roleId     = $roleId;
+            // An unknown group of a ModuleUsersUI user is not full access.
+            $accessData->fullAccess = '0';
             $roleData = AccessGroups::findFirst(['id=:id:', 'bind' => ['id' => $roleId]]);
             if($roleData){
                 $accessData->roleName   = $roleData->name;
                 $accessData->fullAccess = $roleData->fullAccess;
             }
-            $accessData->username = $session[SessionController::USER_NAME]??'';
+            $accessData->username = (string)($identity['user_name'] ?? '');
             $filterCred = [
                 'user_login=:user_login:',
                 'bind' => [
-                    'user_login' => $session[SessionController::USER_NAME]??""
+                    'user_login' => $accessData->username
                 ]
             ];
             $credUI = UsersCredentials::findFirst($filterCred);
@@ -600,7 +599,12 @@ class ModuleExtendedCDRsController extends BaseController
         $reportData->searchText = $searchPhrase['value']??'';
 
         $reportData->minBillSec = $this->request->getPost('minBillSec')??'';
-        $reportData->sendingScheduledReport = $this->request->getPost('sendingScheduledReport')??'0';
+        // Scheduled e-mail reports are a full-access feature (the form hides the block otherwise).
+        // Enforce it here too: report2email runs in CLI, so a restricted user could otherwise
+        // schedule a report and receive data outside of their ACL scope.
+        $reportData->sendingScheduledReport = ($accessData['fullAccess'] ?? '0') === '1'
+            ? ($this->request->getPost('sendingScheduledReport')??'0')
+            : '0';
         $reportData->dateMonth = $this->request->getPost('dateMonth')??'';
         $reportData->day = $this->request->getPost('day')??'';
         $reportData->time = $this->request->getPost('time')??'';

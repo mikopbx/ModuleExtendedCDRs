@@ -19,6 +19,7 @@
 
 use MikoPBX\Core\System\SystemMessages;
 use Modules\ModuleExtendedCDRs\Lib\GetReport;
+use Modules\ModuleExtendedCDRs\Lib\ReportOwnerAcl;
 use Modules\ModuleExtendedCDRs\Models\ReportSettings;
 use MikoPBX\Core\System\Notifications;
 use MikoPBX\Core\System\Util;
@@ -36,13 +37,19 @@ if(!$settings || (int)$settings->sendingScheduledReport !== 1 || empty($settings
     SystemMessages::sysLogMsg($ident, "sendingScheduledReport is not 1 OR empty email");
     exit(2);
 }
+// Cron has no user: apply the ACL of the variant's owner, as their own report page would.
+$ownerAcl = ReportOwnerAcl::resolve((int)$settings->userID);
+if($ownerAcl === null){
+    SystemMessages::sysLogMsg($ident, "owner $settings->userID of report $id has no enabled ModuleUsersUI account, report not sent");
+    exit(3);
+}
 if('CallDetails' === $settings->reportNameID){
-    $gr = new GetReport();
+    $gr = new GetReport($ownerAcl);
     $view = $gr->history($settings->searchText);
     $view->title = $settings->variantName;
     $filename = GetReport::exportHistoryPdf($view, true);
 }elseif ('OutgoingEmployeeCalls' === $settings->reportNameID){
-    $gr = new GetReport();
+    $gr = new GetReport($ownerAcl);
     $view = $gr->outgoingEmployeeCalls($settings->searchText);
     $view->title = $settings->variantName;
     $filename = GetReport::exportOutgoingEmployeeCallsPrintPdf($view, true);

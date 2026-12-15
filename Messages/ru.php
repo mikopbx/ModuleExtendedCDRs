@@ -94,4 +94,6 @@ return [
     'repModuleExtendedCDRs_ArchiveLarge' => 'Слишком много записей. Выберите меньший период.',
     'repModuleExtendedCDRs_ArchiveExpired' => 'Срок хранения архива истёк. Нажмите скачивание ещё раз.',
     'repModuleExtendedCDRs_ArchiveAuth' => 'Сессия истекла или доступ запрещён. Обновите страницу.',
+    'repModuleExtendedCDRs_ArchiveMissing' => 'Архив передан браузеру. Недоступно записей: {missing} — файлы удалены с АТС или не загружены из внешнего хранилища.',
+    'repModuleExtendedCDRs_AclDenied' => 'Ограничение прав доступа: ваша учётная запись не имеет доступа к записям разговоров. Обратитесь к администратору АТС.',
 ];

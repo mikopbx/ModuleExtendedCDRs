@@ -76,4 +76,6 @@ return [
     'repModuleExtendedCDRs_ArchiveLarge' => 'Too many recordings. Select a shorter period.',
     'repModuleExtendedCDRs_ArchiveExpired' => 'Archive expired. Click download to prepare it again.',
     'repModuleExtendedCDRs_ArchiveAuth' => 'Session expired or access denied. Refresh the page.',
+    'repModuleExtendedCDRs_ArchiveMissing' => 'Archive handed to the browser. Unavailable recordings: {missing} — files were deleted from the PBX or could not be fetched from external storage.',
+    'repModuleExtendedCDRs_AclDenied' => 'Access restricted: your account has no access to call records. Contact the PBX administrator.',
 ];
