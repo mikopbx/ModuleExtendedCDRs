@@ -17,6 +17,7 @@ namespace Modules\ModuleExtendedCDRs\bin {class ConnectorDB {
 }}
 namespace {
     require dirname(__DIR__).'/Lib/RestAPI/Controllers/ApiController.php';
+    require dirname(__DIR__).'/Lib/AclScope.php';
     require dirname(__DIR__).'/Lib/GetReport.php';
     $controller=new \Modules\ModuleExtendedCDRs\Lib\RestAPI\Controllers\ApiController();
     $controller->request=new class {public function getJwtPayload(){return ['userId'=>'alice','role'=>'ModuleUsersUI_1','exp'=>123];}};

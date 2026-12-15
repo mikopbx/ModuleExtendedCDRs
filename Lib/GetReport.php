@@ -21,8 +21,6 @@ namespace Modules\ModuleExtendedCDRs\Lib;
 
 use MikoPBX\Common\Models\Extensions;
 use MikoPBX\Common\Models\IncomingRoutingTable;
-use MikoPBX\Common\Providers\PBXConfModulesProvider;
-use MikoPBX\Modules\Config\CDRConfigInterface;
 use Modules\ModuleUsersGroups\Models\GroupMembers;
 use Mpdf\Mpdf;
 use Mpdf\Output\Destination;
@@ -41,11 +39,31 @@ require_once(dirname(__DIR__) . '/vendor/autoload.php');
 class GetReport
 {
     private ?array $archiveAcl = null;
+    private ?AclScope $aclScope = null;
 
     /** Only server-captured ACL constraints may be passed by the archive worker. */
     public function __construct(?array $archiveAcl = null)
     {
         $this->archiveAcl = $archiveAcl;
+    }
+
+    /**
+     * ACL restriction of the current user, resolved once per report.
+     * Archive worker: constraints captured by the REST request. Web/REST: hook with the JWT role.
+     * CLI without captured constraints (cron reports): no user, no restriction.
+     */
+    private function aclScope(): AclScope
+    {
+        if ($this->aclScope === null) {
+            if ($this->archiveAcl !== null) {
+                $this->aclScope = AclScope::fromHookResult($this->archiveAcl);
+            } elseif (php_sapi_name() === 'cli') {
+                $this->aclScope = AclScope::none();
+            } else {
+                $this->aclScope = AclScope::resolveWeb(AclContext::fromWebSession());
+            }
+        }
+        return $this->aclScope;
     }
 
 
@@ -63,6 +81,27 @@ class GetReport
         $params = [$start, $end, $numbers, $additionalNumbers];
 
         $parameters['order'] = ['date desc'];
+        // Queue statistics follow the same ACL as the call history: only calls (linkedid) the user
+        // may see in cdr_general. Both tables live in the module's SQLite database.
+        $aclScope = $this->aclScope();
+        if ($aclScope->deniesEverything()) {
+            return [];
+        }
+        if ($aclScope->mode() !== AclScope::MODE_NONE) {
+            $acl = $aclScope->raw();
+            $old = trim((string)($parameters['conditions'] ?? ''));
+            // src_num/dst_num are not indexed: bound the sub-query to the report period through the
+            // "start" index (plus one day for calls that cross midnight), never the whole history.
+            $period = '';
+            if ($start !== '' && $end !== '' && ($endTs = strtotime($end)) !== false) {
+                $period = ' AND AclCdr.start BETWEEN :aclQueueFrom: AND :aclQueueTo:';
+                $parameters['bind']['aclQueueFrom'] = substr($start, 0, 10);
+                $parameters['bind']['aclQueueTo'] = date('Y-m-d', $endTs + 86400) . ' 23:59:59';
+            }
+            $parameters['conditions'] = '(' . ($old === '' ? '1=1' : $old) . ') AND linkedid IN (SELECT AclCdr.linkedid FROM '
+                . CallHistory::class . ' AS AclCdr WHERE (' . self::qualifyAclColumns($acl['conditions'], 'AclCdr') . ')' . $period . ')';
+            $parameters['bind'] = array_merge($parameters['bind'] ?? [], $acl['bind']);
+        }
 //        if (!empty($limit)) {
 //            $parameters['limit'] = $limit;
 //        }
@@ -70,6 +109,38 @@ class GetReport
 //            $parameters['offset'] = $offset;
 //        }
         return ConnectorDB::invoke('getCdrQueue', [$parameters]);
+    }
+
+    /**
+     * Whether the current user may access a recording, identified by the CDR UNIQUEID
+     * (CallRecordID) or, for the legacy "view" parameter, by its stored path.
+     * Callers without a restricted role (administrators, API keys, localhost) are not limited.
+     */
+    public function recordingAllowed(string $uniqueId, string $path = ''): bool
+    {
+        $aclScope = $this->aclScope();
+        if ($aclScope->mode() === AclScope::MODE_NONE) {
+            return true;
+        }
+        if ($aclScope->deniesEverything() || ($uniqueId === '' && $path === '')) {
+            return false;
+        }
+        $parameters = $uniqueId !== ''
+            ? ['conditions' => 'UNIQUEID = :aclRecordId:', 'bind' => ['aclRecordId' => $uniqueId]]
+            : ['conditions' => 'recordingfile = :aclRecordPath:', 'bind' => ['aclRecordPath' => $path]];
+        $parameters['columns'] = 'id';
+        $parameters['limit'] = 1;
+        return !empty($this->selectCDRRecordsWithFilters($parameters));
+    }
+
+    /**
+     * Qualifies the call-leg columns used by ACL conditions with a model alias, so the condition
+     * can run inside a sub-query next to another model.
+     */
+    private static function qualifyAclColumns(string $conditions, string $alias): string
+    {
+        // Not after ":" or "{" — those are bind placeholders (:linkedid:, {x:array}), not columns.
+        return (string)preg_replace('/(?<![\w.:{])(src_num|dst_num|linkedid|UNIQUEID|recordingfile)\b(?!:)/', $alias . '.$1', $conditions);
     }
 
     public static function getTmpDir():string
@@ -217,15 +288,14 @@ class GetReport
             $view->conditions = 'empty';
             return $view;
         }
-        $additionalFilter = [];
-        if (php_sapi_name() !== 'cli') {
-            $aclContext = AclContext::fromWebSession();
-            PBXConfModulesProvider::hookModulesMethod(CDRConfigInterface::APPLY_ACL_FILTERS_TO_CDR_QUERY, [&$additionalFilter, $aclContext]);
-        }
-        $view->additionalFilter = $additionalFilter;
-        $view->baseNumberFilter = array_merge($numbers, $additionalNumbers, $additionalFilter);
+        $aclScope = $this->aclScope();
+        $additionalFilter = $aclScope->raw();
+        // The raw ACL is not sent to the client: in the exclusion mode it lists hidden employees.
+        $view->aclDenied = $aclScope->deniesEverything();
+        $view->baseNumberFilter = array_values(array_unique(array_merge($numbers, $additionalNumbers)));
 
-        $recordsFilteredReq = $includeStatistics
+        // A user who may not see any call gets zero statistics without querying the worker.
+        $recordsFilteredReq = ($includeStatistics && !$aclScope->deniesEverything())
             ? ConnectorDB::invoke('getCountCdr', [$start, $end, $numbers, $additionalNumbers, $additionalFilter, $minBilSec, $ids, $conversationEmployees])
             : [];
         $view->recordsFiltered = $recordsFilteredReq['cCalls'] ?? 0;
@@ -727,29 +797,19 @@ class GetReport
         ];
 
         $view = $this->history($searchPhrase);
-        $baseNumberFilter = $view->baseNumberFilter;
-        if (isset($baseNumberFilter['bind'])) {
-            $baseNumberFilter = $baseNumberFilter['bind']['filteredExtensions'] ?? [];
+        // Employees chosen in the search (numbers, groups), restricted by the user's ACL scope.
+        $selectedNumbers = array_values(array_unique(array_map('strval', $view->baseNumberFilter ?? [])));
+        $extensionsFilter = [
+            'type=:staffType:',
+            'columns' => 'number,callerid',
+            'order' => 'number',
+            'bind' => ['staffType' => Extensions::TYPE_SIP],
+        ];
+        if (!empty($selectedNumbers)) {
+            $extensionsFilter[0] .= ' AND number IN ({selectedNumbers:array})';
+            $extensionsFilter['bind']['selectedNumbers'] = $selectedNumbers;
         }
-        $resultView->additionalFilter = array_unique(
-            array_merge($view->additionalFilter['bind']['filteredExtensions'] ?? [], $baseNumberFilter)
-        );
-        if (empty($resultView->additionalFilter)) {
-            $extensionsFilter = [
-                'type="' . Extensions::TYPE_SIP . '"',
-                'columns' => 'number,callerid',
-                'order' => 'number'
-            ];
-        } else {
-            $extensionsFilter = [
-                'type="' . Extensions::TYPE_SIP . '" AND number IN ({numbers:array})',
-                'columns' => 'number,callerid',
-                'order' => 'number',
-                'bind' => [
-                    'numbers' => $resultView->additionalFilter
-                ]
-            ];
-        }
+        $extensionsFilter = $this->aclScope()->applyToStaffQuery($extensionsFilter);
         $staffNumbers = Extensions::find($extensionsFilter)->toArray();
         $staffNumbers = array_combine(
             array_column($staffNumbers, 'number'),
@@ -765,10 +825,7 @@ class GetReport
                 continue;
             }
             foreach ($call[4] as $detail) {
-                if (!empty($resultView->additionalFilter) && !in_array(
-                        $detail['src_num'],
-                        $resultView->additionalFilter
-                    )) {
+                if (!isset($staffNumbers[$detail['src_num']])) {
                     continue;
                 }
                 if ($detail['billSecInt'] >= $minBilSec) {
@@ -1342,17 +1399,11 @@ class GetReport
      */
     private function selectCDRRecordsWithFilters(array $parameters): array
     {
-        if ($this->archiveAcl !== null) {
-            $parameters['conditions'] = '(' . ($parameters['conditions'] ?? '1=1') . ') AND (' . $this->archiveAcl['conditions'] . ')';
-            $parameters['bind'] = array_merge($parameters['bind'] ?? [], $this->archiveAcl['bind'] ?? []);
-        } elseif (php_sapi_name() !== 'cli') {
-            // Apply ACL filters to CDR query using hook method
-            $aclContext = AclContext::fromWebSession();
-            PBXConfModulesProvider::hookModulesMethod(CDRConfigInterface::APPLY_ACL_FILTERS_TO_CDR_QUERY, [&$parameters, $aclContext]);
-        }
-        if(isset($parameters['conditions']) && strpos($parameters['conditions'],  'AND') === 0){
+        if(isset($parameters['conditions']) && strpos(ltrim($parameters['conditions']),  'AND') === 0){
             $parameters['conditions'] = "1=1 ".$parameters['conditions'];
         }
+        // Same ACL scope for every query of this report (archive: captured constraints; web/REST: hook).
+        $parameters = $this->aclScope()->applyTo($parameters);
         // Retrieve CDR records based on the filtered parameters
         return ConnectorDB::invoke('getCdr', [$parameters]);
     }

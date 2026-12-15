@@ -58,7 +58,7 @@ class AclContext
             if ($di === null) {
                 return [];
             }
-            $role = self::resolveRole($di);
+            $role = self::resolveIdentity($di)['role'];
             if (empty($role)) {
                 // Not a role-restricted ModuleUsersUI user (e.g. a full-access
                 // admin, or an install without ModuleUsersUI): no restriction.
@@ -75,33 +75,69 @@ class AclContext
     }
 
     /**
-     * Resolve the current user role, mirroring SecurityPlugin::extractRoleFromJwt():
-     * JWT Bearer header first, then refreshToken cookie, with a legacy PHP-session
-     * fallback for older cores that stored the role in the session.
+     * Role and login of the current web/REST user, for ownership (report variants, schedules).
+     * Never throws; CLI or unresolvable → nulls.
+     *
+     * @return array{role:?string,user_name:?string}
+     */
+    public static function currentIdentity(): array
+    {
+        $none = ['role' => null, 'user_name' => null];
+        if (php_sapi_name() === 'cli') {
+            return $none;
+        }
+        try {
+            $di = MikoPBXVersion::getDefaultDi();
+            return $di === null ? $none : self::resolveIdentity($di);
+        } catch (\Throwable $e) {
+            return $none;
+        }
+    }
+
+    /**
+     * Resolve the current user role and login, mirroring SecurityPlugin::extractRoleFromJwt():
+     * REST request payload, JWT Bearer header, refreshToken cookie, legacy PHP session.
+     * The first source that knows the role also provides the login.
      *
      * @param \Phalcon\Di\DiInterface $di
-     * @return string|null The role string, or null when none applies.
+     * @return array{role:?string,user_name:?string}
      */
-    private static function resolveRole($di): ?string
+    private static function resolveIdentity($di): array
     {
+        // 0. PBXCoreREST request (module REST exports, XLSX/PDF buttons): the authentication
+        //    middleware has already validated the Bearer token and stored its payload on the
+        //    request. The 'jwt' and session services are not registered in the REST container,
+        //    so without this branch REST exports were never filtered. No payload means a non-JWT
+        //    REST caller (localhost/internal, API key) — no ModuleUsersUI role, as before.
+        if ($di->has('request')) {
+            $request = $di->getShared('request');
+            if (method_exists($request, 'getJwtPayload')) {
+                $payload = $request->getJwtPayload();
+                return self::identity(is_array($payload) ? ($payload['role'] ?? null) : null,
+                    is_array($payload) ? ($payload['userId'] ?? null) : null);
+            }
+        }
+
         if ($di->has(JwtProvider::SERVICE_NAME)) {
             $jwt = $di->getShared(JwtProvider::SERVICE_NAME);
 
             // 1. Bearer token in Authorization header (AJAX requests).
             if ($di->has('request')) {
-                $role = $jwt->extractRoleFromHeader($di->getShared('request')->getHeader('Authorization'));
-                if (!empty($role)) {
-                    return $role;
+                $header = (string)$di->getShared('request')->getHeader('Authorization');
+                if (strpos($header, 'Bearer ') === 0) {
+                    $payload = $jwt->validate(substr($header, 7));
+                    if (is_array($payload) && !empty($payload['role'])) {
+                        return self::identity($payload['role'], $payload['userId'] ?? null);
+                    }
                 }
             }
 
-            // 2. refreshToken cookie -> Redis lookup (browser page loads). extractRoleFromRefreshToken()
-            //    swallows its own errors and returns null on a Redis outage (see core JwtProvider),
-            //    so an infrastructure failure here yields null, not an exception — this path cannot
-            //    be made fail-closed on Redis from the module side, it degrades to the session
-            //    fallback below exactly as core's own SecurityPlugin does. The only throw this catch
-            //    guards is cookie decryption in getValue() (rotated crypt key / tampered cookie),
-            //    which core treats as "not authenticated" and is benign here.
+            // 2. refreshToken cookie -> Redis lookup (browser page loads). The Core helpers
+            //    swallow their own errors and return null on a Redis outage, so an infrastructure
+            //    failure degrades to the session fallback below exactly as core's own
+            //    SecurityPlugin does. The only throw this catch guards is cookie decryption in
+            //    getValue() (rotated crypt key / tampered cookie), which core treats as
+            //    "not authenticated" and is benign here.
             if ($di->has('cookies')) {
                 try {
                     $cookies = $di->getShared('cookies');
@@ -110,7 +146,9 @@ class AclContext
                         if (!empty($refreshToken)) {
                             $role = $jwt->extractRoleFromRefreshToken($refreshToken);
                             if (!empty($role)) {
-                                return $role;
+                                $user = method_exists($jwt, 'extractUserIdFromRefreshToken')
+                                    ? $jwt->extractUserIdFromRefreshToken($refreshToken) : null;
+                                return self::identity($role, $user);
                             }
                         }
                     }
@@ -124,10 +162,21 @@ class AclContext
         if ($di->has(SessionProvider::SERVICE_NAME)) {
             $session = $di->getShared(SessionProvider::SERVICE_NAME)->get(SessionController::SESSION_ID);
             if (is_array($session) && !empty($session[SessionController::ROLE])) {
-                return $session[SessionController::ROLE];
+                return self::identity($session[SessionController::ROLE], $session[SessionController::USER_NAME] ?? null);
             }
         }
 
-        return null;
+        return self::identity(null, null);
+    }
+
+    /**
+     * @return array{role:?string,user_name:?string}
+     */
+    private static function identity($role, $userName): array
+    {
+        return [
+            'role' => is_string($role) && $role !== '' ? $role : null,
+            'user_name' => is_string($userName) && $userName !== '' ? $userName : null,
+        ];
     }
 }

@@ -64,14 +64,17 @@ final class RecordingArchiveJobs
             $job['state']='building'; $this->save($job);
             try {
                 $lastProgress=0.0;
-                $manifest = $build($job['input'], function (int $completed, int $total) use (&$job, &$lastProgress): void {
+                $result = $build($job['input'], function (int $completed, int $total) use (&$job, &$lastProgress): void {
                     $job['completed']=$completed; $job['total']=$total;
                     if (microtime(true)-$lastProgress>=0.5 || $completed===$total) {
                         $this->save($job); $lastProgress=microtime(true);
                     }
                 }, $this->root.'/'.$id.'.tar');
                 if (!is_file($this->root.'/'.$id.'.tar')) throw new RuntimeException('archive_build_failed');
-                $job['manifest']=$manifest;
+                // Builders return either the manifest alone or ['manifest'=>..., 'missing'=>N].
+                $structured = is_array($result) && array_key_exists('manifest', $result) && array_key_exists('missing', $result);
+                $job['manifest']=$structured ? (array)$result['manifest'] : (array)$result;
+                $job['missing']=$structured ? (int)$result['missing'] : 0;
                 $job['state']='ready'; $job['expires']=time()+$this->ttl;
                 $job['bytes']=filesize($this->root.'/'.$id.'.tar');
             } catch (Throwable $e) {
@@ -188,7 +191,7 @@ final class RecordingArchiveJobs
     }
     private function publicState(array $job): array
     {
-        return array_intersect_key($job,array_flip(['id','state','completed','total','error','bytes','expires']));
+        return array_intersect_key($job,array_flip(['id','state','completed','total','error','bytes','expires','missing']));
     }
     private function all(): array
     {

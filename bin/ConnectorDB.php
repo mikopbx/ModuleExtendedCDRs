@@ -31,6 +31,7 @@ use Modules\ModuleExtendedCDRs\Lib\CdrQueryBuilder;
 use Modules\ModuleExtendedCDRs\Lib\CheckpointPolicy;
 use Modules\ModuleExtendedCDRs\Lib\BatchPersistenceResult;
 use Modules\ModuleExtendedCDRs\Lib\AtomicBatch;
+use Modules\ModuleExtendedCDRs\Lib\DailyStatsCache;
 use Modules\ModuleExtendedCDRs\Lib\QuarantineActivation;
 use Modules\ModuleExtendedCDRs\Lib\QuarantinePolicy;
 use Modules\ModuleExtendedCDRs\Lib\BatchLogContext;
@@ -755,6 +756,9 @@ class ConnectorDB extends WorkerBase
 
             $start = microtime(true);
             $persistence = $this->batchSaveCallHistory($rowsToSave, $arrKeys);
+            // Calls of already cached days may arrive late (back-fill, sync lag): drop those
+            // days from the statistics cache in the same transaction as the data.
+            DailyStatsCache::invalidate($this->di->getShared(CdrDbProvider::SERVICE_NAME), DailyStatsCache::datesOf($rowsToSave));
             $CallHistorySaveTime = microtime(true) - $start;
 
             $start = microtime(true);
@@ -1383,6 +1387,13 @@ class ConnectorDB extends WorkerBase
         )";
         $db->execute($sql);
         $this->logger->writeInfo('Ensured daily_call_stats table exists');
+        try {
+            if (DailyStatsCache::upgrade($db)) {
+                $this->logger->writeInfo('daily_call_stats discarded: built by an older version, days are recomputed on demand');
+            }
+        } catch (Throwable $e) {
+            $this->logger->writeError('daily_call_stats upgrade failed: ' . $e->getMessage());
+        }
     }
 
     /**

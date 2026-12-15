@@ -79,15 +79,18 @@ class CdrQueryBuilder
     public function whereFilteredExtensions(array $additionalFilter): self
     {
         $extFilter = $additionalFilter['bind']['filteredExtensions'] ?? [];
-        if (empty($extFilter)) {
+        if (empty($extFilter) && trim((string)($additionalFilter['conditions'] ?? '')) === '') {
             return $this;
         }
+        // An ACL condition without an extension list (e.g. ModuleUsersUI "1=0") must still apply,
+        // otherwise the statistics would count calls the table hides. "x IN (NULL)" and
+        // "x NOT IN (NULL)" are never true in SQLite, so an empty list restricts in both modes.
         foreach ($extFilter as &$value) {
             $value = ConnectorDB::getPhoneIndex($value);
             $this->bindParams[":IndexAdd$value"] = $value;
         }
         unset($value);
-        $placeholders = implode(', ', array_map(static function ($value) {
+        $placeholders = empty($extFilter) ? 'NULL' : implode(', ', array_map(static function ($value) {
             return ":IndexAdd$value";
         }, $extFilter));
         $conditionStr = str_replace(

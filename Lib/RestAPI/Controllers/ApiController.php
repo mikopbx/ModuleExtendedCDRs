@@ -55,6 +55,19 @@ class ApiController extends ModulesControllerBase
             $candidate = (string) $this->request->get('view');
         }
 
+        // A restricted ModuleUsersUI user may only fetch recordings of calls they can see in the
+        // history. Same 404 as for an unknown recording, so the endpoint does not reveal which exist.
+        try {
+            $allowed = (new GetReport())->recordingAllowed($id, $id === '' ? $candidate : '');
+        } catch (\Throwable $exception) {
+            $allowed = false;
+        }
+        if (!$allowed) {
+            Util::sysLogMsg('ModuleExtendedCDRs', 'event=recording_rejected reason=acl endpoint=records');
+            $this->sendError(404);
+            return;
+        }
+
         try {
             $policy = new RecordingPathPolicy(Directories::getDir(Directories::AST_MONITOR_DIR));
             $result = $policy->validate($candidate);

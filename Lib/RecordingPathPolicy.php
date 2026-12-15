@@ -8,13 +8,20 @@ final class RecordingPathPolicy
 {
     private string $recordingRoot;
 
+    /** Root as configured (may be a symlinked path, the form stored in CDR). */
+    private string $configuredRoot;
+
+    /** @var string[] Extra trusted roots, e.g. Core's local cache of recordings fetched from S3. */
+    private array $additionalRoots = [];
+
     /** @var array<string,string> */
     private array $mimeTypes;
 
     /**
      * @param array<string,string> $mimeTypes
+     * @param string[] $additionalRoots Optional extra roots; missing directories are ignored.
      */
-    public function __construct(string $recordingRoot, array $mimeTypes = [])
+    public function __construct(string $recordingRoot, array $mimeTypes = [], array $additionalRoots = [])
     {
         $realRoot = realpath($recordingRoot);
         if ($realRoot === false || !is_dir($realRoot)) {
@@ -22,6 +29,13 @@ final class RecordingPathPolicy
         }
 
         $this->recordingRoot = rtrim($realRoot, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+        $this->configuredRoot = rtrim($recordingRoot, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+        foreach ($additionalRoots as $root) {
+            $realExtra = is_string($root) && $root !== '' ? realpath($root) : false;
+            if ($realExtra !== false && is_dir($realExtra)) {
+                $this->additionalRoots[] = rtrim($realExtra, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+            }
+        }
         $this->mimeTypes = $mimeTypes ?: [
             'mp3' => 'audio/mpeg',
             'wav' => 'audio/wav',
@@ -41,7 +55,7 @@ final class RecordingPathPolicy
             return RecordingPathResult::rejected('missing_recording', 404);
         }
 
-        if (strpos($realCandidate . DIRECTORY_SEPARATOR, $this->recordingRoot) !== 0) {
+        if (!$this->isInsideTrustedRoot($realCandidate)) {
             return RecordingPathResult::rejected('outside_recording_root', 404);
         }
 
@@ -59,5 +73,28 @@ final class RecordingPathPolicy
             $this->mimeTypes[$extension],
             basename($realCandidate)
         );
+    }
+
+    /**
+     * True when a path stored in CDR names a file under the recording root, without touching
+     * the filesystem (the file may have been moved to external storage).
+     */
+    public function isStoredUnderRecordingRoot(string $candidate): bool
+    {
+        if ($candidate === '' || strpos($candidate, "\0") !== false || $candidate[0] !== DIRECTORY_SEPARATOR
+            || preg_match('~(^|/)\.\.?(/|$)~', $candidate) === 1) {
+            return false;
+        }
+        return strpos($candidate, $this->recordingRoot) === 0 || strpos($candidate, $this->configuredRoot) === 0;
+    }
+
+    private function isInsideTrustedRoot(string $realCandidate): bool
+    {
+        foreach (array_merge([$this->recordingRoot], $this->additionalRoots) as $root) {
+            if (strpos($realCandidate . DIRECTORY_SEPARATOR, $root) === 0) {
+                return true;
+            }
+        }
+        return false;
     }
 }
