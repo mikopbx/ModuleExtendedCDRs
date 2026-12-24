@@ -19,6 +19,7 @@
 
 namespace Modules\ModuleExtendedCDRs\Lib;
 
+use MikoPBX\Common\Models\CallQueues;
 use MikoPBX\Common\Models\Extensions;
 use MikoPBX\Common\Models\IncomingRoutingTable;
 use Modules\ModuleUsersGroups\Models\GroupMembers;
@@ -32,6 +33,7 @@ use DateTime;
 use MikoPBX\Common\Models\Sip;
 use MikoPBX\Core\System\Util;
 use Modules\ModuleExtendedCDRs\bin\ConnectorDB;
+use Modules\ModuleExtendedCDRs\Lib\Providers\CdrDbProvider;
 use Modules\ModuleExtendedCDRs\Models\CallHistory;
 
 require_once(dirname(__DIR__) . '/vendor/autoload.php');
@@ -131,6 +133,84 @@ class GetReport
         $parameters['columns'] = 'id';
         $parameters['limit'] = 1;
         return !empty($this->selectCDRRecordsWithFilters($parameters));
+    }
+
+    /**
+     * Daily queue report for the given filter, under the ACL of the current user.
+     *
+     * @param string      $json   Search phrase of the report.
+     * @param string|null $metric Summary metric whose calls are needed; null for the summary itself.
+     * @return array{result:array,from:string,to:string,queues:string[],excludeShort:bool} queues — names, "-" for calls without a queue.
+     */
+    public function dailyQueueReport(string $json, ?string $metric = null): array
+    {
+        $zone = new \DateTimeZone(date_default_timezone_get());
+        [$from, $to, $queueIds, $excludeShort] = DailyQueueResults::parseFilter($json, $zone);
+        $extensions = $names = [];
+        if ($queueIds) {
+            $known = ['-' => ['-', '-']];
+            foreach (CallQueues::find(['columns' => 'uniqid, extension, name']) as $queue) {
+                $known[(string)$queue->uniqid] = [(string)$queue->extension, (string)$queue->name];
+            }
+            foreach ($queueIds as $id) {
+                if (!isset($known[$id]) || $known[$id][0] === '') {
+                    throw new \InvalidArgumentException('invalid_queues');
+                }
+                [$extensions[], $names[]] = $known[$id];
+            }
+        }
+        $di = MikoPBXVersion::getDefaultDi();
+        if (!$di->has(CdrDbProvider::SERVICE_NAME)) {
+            $di->register(new CdrDbProvider());
+        }
+        $db = $di->getShared(CdrDbProvider::SERVICE_NAME)->getInternalHandler();
+        $service = new DailyQueueResults();
+        $result = $metric === null
+            ? $service->calculate($db, $from, $to, $extensions, $excludeShort, $this->aclScope(), $zone)
+            : $service->calls($db, $metric, $from, $to, $extensions, $excludeShort, $this->aclScope(), $zone);
+        return ['result' => $result, 'from' => $from, 'to' => $to, 'queues' => $names, 'excludeShort' => $excludeShort];
+    }
+
+    /**
+     * Journal rows of selected calls with their outcome, read in portions to bound the memory.
+     *
+     * @param array $calls Calls of DailyQueueResults::calls().
+     */
+    public function dailyQueueCallRows(array $calls, bool $mintPlayback = false): \Generator
+    {
+        foreach (array_chunk($calls, 500) as $portion) {
+            $outcomes = array_column($portion, 'outcome', 'linkedid');
+            foreach ($this->callsByLinkedIds(array_column($portion, 'linkedid'), $mintPlayback) as $row) {
+                $row['outcome'] = $outcomes[$row['DT_RowId']] ?? '';
+                yield $row;
+            }
+        }
+    }
+
+    /**
+     * Journal rows of the given calls, in the given order. Legs obey the same ACL as the call history.
+     *
+     * @param string[] $linkedIds One page of calls.
+     */
+    public function callsByLinkedIds(array $linkedIds, bool $mintPlayback = false): array
+    {
+        if (empty($linkedIds) || $this->aclScope()->deniesEverything()) {
+            return [];
+        }
+        $records = $this->selectCDRRecordsWithFilters([
+            'conditions' => 'linkedid IN ({ids:array})',
+            'columns' => 'id,disposition,start,answer,endtime,src_num,dst_num,billsec,recordingfile,did,dst_chan,linkedid,is_app,verbose_call_id,typeCall,waitTime,line,stateCall,UNIQUEID,core_cdr_id',
+            'bind' => ['ids' => array_values($linkedIds)],
+            'order' => ['linkedid desc', 'start asc', 'id asc'],
+        ]);
+        $rows = array_column($this->prepareCdrData($records, $mintPlayback), null, 'DT_RowId');
+        $ordered = [];
+        foreach ($linkedIds as $linkedId) {
+            if (isset($rows[$linkedId])) {
+                $ordered[] = $rows[$linkedId];
+            }
+        }
+        return $ordered;
     }
 
     /**

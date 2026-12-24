@@ -9,10 +9,12 @@
 
 namespace Modules\ModuleExtendedCDRs\Lib\RestAPI\Controllers;
 
+use MikoPBX\Common\Providers\LanguageProvider;
 use MikoPBX\Core\System\Directories;
 use MikoPBX\Core\System\Util;
 use MikoPBX\PBXCoreREST\Controllers\Modules\ModulesControllerBase;
 use Modules\ModuleExtendedCDRs\bin\ConnectorDB;
+use Modules\ModuleExtendedCDRs\Lib\DailyQueueExport;
 use Modules\ModuleExtendedCDRs\Lib\DownloadHeaderPolicy;
 use Modules\ModuleExtendedCDRs\Lib\GetReport;
 use Modules\ModuleExtendedCDRs\Lib\RecordingPathPolicy;
@@ -208,6 +210,10 @@ class ApiController extends ModulesControllerBase
         ini_set('memory_limit', '2024M');
         ini_set('pcre.backtrack_limit', '10000000');
         $reportNameID   = $this->request->get('reportNameID');
+        if (ReportSettings::REPORT_DAILY_QUEUE_RESULTS === $reportNameID) {
+            $this->exportDailyQueueResults();
+            return;
+        }
         if(ReportSettings::REPORT_QUEUES  === $reportNameID){
             $this->exportHistoryQueue();
             return;
@@ -236,6 +242,70 @@ class ApiController extends ModulesControllerBase
     }
 
     /** Legacy preparation URL: returns the same asynchronous job as the new button. */
+    /** Export the daily queue report, or the calls behind one of its metrics when "metric" is given. */
+    private function exportDailyQueueResults(): void
+    {
+        $type = $this->request->get('type');
+        $search = $this->request->get('search');
+        $metric = $this->request->get('metric');
+        $title = $this->request->get('title');
+        // Excel is offered only for the list of calls.
+        if (!in_array($type, $metric === null ? ['pdf'] : ['pdf', 'xlsx'], true) || !is_string($search) || ($metric !== null && !is_string($metric))) {
+            $this->sendError(400);
+            return;
+        }
+        set_time_limit(300);
+        $translate = static fn (string $key): string => Util::translate($key, false);
+        $prefix = 'repModuleExtendedCDRs_DailyQueueResults';
+        try {
+            $gr = new GetReport();
+            $report = $gr->dailyQueueReport($search, $metric);
+            if ($metric !== null && $type === 'pdf' && count($report['result']['calls']) > DailyQueueExport::PDF_MAX_CALLS) {
+                $this->sendError(413);
+                return;
+            }
+            $period = date('d/m/Y', strtotime($report['from'])) . ' - ' . date('d/m/Y', strtotime($report['to'] . ' -1 day'));
+            $queues = array_map(static fn (string $name): string => $name === '-' ? $translate($prefix . '_EmptyQueue') : $name, $report['queues']);
+            $filters = [implode(', ', $queues) ?: $translate($prefix . '_AllQueues')];
+            if ($report['excludeShort']) {
+                $filters[] = $translate($prefix . '_ExcludeShortCallsHelp');
+            }
+            $title = is_string($title) && trim($title) !== '' ? mb_substr(trim($title), 0, 200) : $translate($prefix);
+            if ($metric !== null) {
+                array_unshift($filters, $title);
+                $title = $translate($prefix . '_' . ucfirst($metric));
+            }
+            $language = (string)$this->di->getShared(LanguageProvider::SERVICE_NAME);
+            $export = new DailyQueueExport($translate, $title, $period, $filters, strpos($language, 'en') === 0 ? '.' : ',');
+            $file = tempnam(GetReport::getTmpDir(), 'daily-queue-');
+            try {
+                if ($type === 'pdf') {
+                    file_put_contents($file, $metric === null
+                        ? $export->summaryPdf($report['result'], GetReport::getTmpDir())
+                        : $export->callsPdf($gr->dailyQueueCallRows($report['result']['calls']), GetReport::getTmpDir()));
+                } else {
+                    $export->callsXlsx($gr->dailyQueueCallRows($report['result']['calls']), GetReport::getTmpDir())->writeToFile($file);
+                }
+                $name = ($metric === null ? 'queue-results' : 'queue-calls-' . $metric) . '-' . date('Y-m-d', strtotime($report['from'])) . '.' . $type;
+                header('Content-Type: ' . ($type === 'pdf' ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'));
+                header('Content-Disposition: attachment; filename="' . $name . '"');
+                header('Content-Length: ' . filesize($file));
+                header('Cache-Control: private, no-store');
+                readfile($file);
+            } finally {
+                @unlink($file);
+            }
+        } catch (\InvalidArgumentException $e) {
+            $this->sendError(400);
+            return;
+        } catch (\Throwable $e) {
+            Util::sysLogMsg('ModuleExtendedCDRs', 'Daily queue export failed: ' . $e->getMessage());
+            $this->sendError(500);
+            return;
+        }
+        exit();
+    }
+
     public function downloads(): void { $this->archivePrepare(); }
 
     public function archivePrepare(): void

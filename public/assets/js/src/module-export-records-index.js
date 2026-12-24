@@ -62,6 +62,12 @@ const ModuleExtendedCDRs = {
 	applyFilterRunning: false,
 
 	tablesInitialized: false,
+	dailyQueueReportId: 'DailyQueueResults',
+	// Must match DailyQueueExport::PDF_MAX_CALLS.
+	dailyQueuePdfMaxCalls: 5000,
+	dailyQueueCallsTotal: 0,
+	dailyQueueRequest: null,
+	legacyDateRange: '',
 
 	tableInitDataOutgoingEmployeeCalls: {
 		wasInit: false,
@@ -473,11 +479,25 @@ const ModuleExtendedCDRs = {
 			}
 		);
 		$('#content-frame').css('display', 'none');
+		$('#dailyQueueFilter').dropdown({onChange: ModuleExtendedCDRs.applyFilter});
+		$('#excludeShortCalls').on('change', ModuleExtendedCDRs.applyFilter);
+		$('#dailyQueueSummary .daily-queue-metric-help')
+			.on('keydown', function(event) {
+				if (event.key === 'Escape') {
+					$(this).addClass('dismissed');
+				}
+			})
+			.on('focusin mouseenter', function() { $(this).removeClass('dismissed'); });
 		// Окончание форматирования базовой страницы
 		//////
 		ModuleExtendedCDRs.changeReportVariant();
 		ModuleExtendedCDRs.initializeDateRangeSelector();
-		
+		ModuleExtendedCDRs.$dateRangeSelector.on('change.dailyQueueResults', () => {
+			if (ModuleExtendedCDRs.isDailyQueueReport()) {
+				ModuleExtendedCDRs.applyFilter();
+			}
+		});
+
 		// Process URL parameters
 		ModuleExtendedCDRs.processUrlParameters();
 
@@ -501,6 +521,9 @@ const ModuleExtendedCDRs = {
 			form.form('set value', 'variantId', parent.attr('data-variant-id'));
 
 			form.form('set value', 'title', parent.find('div.content div.title').text().trim());
+			if (reportId === ModuleExtendedCDRs.dailyQueueReportId) {
+				return;
+			}
 			form.form('set value', 'minBillSec', parent.attr('data-min-bill-sec'));
 			form.form('set value', 'sendingScheduledReport', parent.attr('data-sending-scheduled-report') === '1');
 			form.form('set value', 'dateMonth', parent.attr('data-date-month'));
@@ -527,7 +550,7 @@ const ModuleExtendedCDRs = {
 				form.form('submit');
 				return;
 			}
-			if (!form.form('is valid', 'minBillSec')) {
+			if (reportNameID !== ModuleExtendedCDRs.dailyQueueReportId && !form.form('is valid', 'minBillSec')) {
 				form.form('submit');
 				return;
 			}
@@ -659,19 +682,32 @@ const ModuleExtendedCDRs = {
 			ModuleExtendedCDRs.applyFilter();
 		});
 		$('#createExcelButton').on('click', function (e) {
-			ModuleExtendedCDRs.startCreateExcelPDF('xlsx');
+			e.preventDefault();
+			if (!ModuleExtendedCDRs.isDailyQueueReport()) {
+				ModuleExtendedCDRs.startCreateExcelPDF('xlsx');
+			}
 		});
 		$('#createPdfButton').on('click', function (e) {
-			ModuleExtendedCDRs.startCreateExcelPDF('pdf');
+			e.preventDefault();
+			if (ModuleExtendedCDRs.isDailyQueueReport()) {
+				ModuleExtendedCDRs.exportDailyQueue($(this), 'pdf');
+			} else {
+				ModuleExtendedCDRs.startCreateExcelPDF('pdf');
+			}
+		});
+		$('#dailyQueueCallsModal [data-export]').on('click', function () {
+			ModuleExtendedCDRs.exportDailyQueue($(this), $(this).attr('data-export'), ModuleExtendedCDRs.dailyQueueCallsQuery.metric);
 		});
 		$('#downloadRecords').on('click', function (e) {
 			e.preventDefault();
-			ModuleExtendedCDRs.startRecordingArchive();
+			if (!ModuleExtendedCDRs.isDailyQueueReport()) {
+				ModuleExtendedCDRs.startRecordingArchive();
+			}
 		});
 		$('#saveSearchSettings').on('click', function (e) {
 			ModuleExtendedCDRs.saveSearchSettings();
 		});
-		$("div.column h4").on('click', function (e) {
+		$('#menu-reports h4[id]').on('click', function (e) {
 			let reportId = $(this).attr('id');
 			$("h1.header i.th.icon").popup('hide');
 			ModuleExtendedCDRs.tablesInitialized = false;
@@ -759,12 +795,17 @@ const ModuleExtendedCDRs = {
 		ModuleExtendedCDRs.updateSettings();
 		ModuleExtendedCDRs.applyFilter();
 
-		// Initialize dropdowns except #additionalFilter (it has its own handler)
-		window[className].$dropDowns.not('#additionalFilter').dropdown({onChange: ModuleExtendedCDRs.applyFilter});
+		// The report filters have their own handlers.
+		window[className].$dropDowns.not('#additionalFilter, #dailyQueueFilter').dropdown({onChange: ModuleExtendedCDRs.applyFilter});
 		window[className].updateSyncState();
 		setInterval(window[className].updateSyncState, 5000);
 	},
+	isDailyQueueReport() {
+		return $('#currentReportNameID').val() === ModuleExtendedCDRs.dailyQueueReportId;
+	},
+
 	changeReportVariant(reportNameID = '', currentVariantId=''){
+		const wasDailyQueue = ModuleExtendedCDRs.isDailyQueueReport();
 		if(reportNameID === ''){
 			reportNameID = $('#currentReportNameID').val();
 			currentVariantId = $('#currentVariantId').val();
@@ -776,12 +817,23 @@ const ModuleExtendedCDRs = {
 		$('#currentReportNameID').val(reportNameID);
 		$('#currentVariantId').val(currentVariantId);
 
-		if(reportNameID === 'CdrQueue'){
-			$('#typeCall').closest('.ui.column').hide();
-			$('#minBillSecContainer').hide();
-		}else{
-			$('#typeCall').closest('.ui.column').show();
-			$('#minBillSecContainer').show();
+		const isDailyQueue = ModuleExtendedCDRs.isDailyQueueReport();
+		const picker = ModuleExtendedCDRs.$dateRangeSelector.data('daterangepicker');
+		if (picker && isDailyQueue && !wasDailyQueue) {
+			ModuleExtendedCDRs.legacyDateRange = ModuleExtendedCDRs.$dateRangeSelector.val();
+		} else if (picker && !isDailyQueue && wasDailyQueue) {
+			ModuleExtendedCDRs.$dateRangeSelector.val(ModuleExtendedCDRs.legacyDateRange);
+		}
+		ModuleExtendedCDRs.cancelDailyQueueRequest();
+		ModuleExtendedCDRs.$formObj.toggleClass('daily-queue-active', isDailyQueue);
+		$('#typeCall').closest('.ui.column').toggle(!isDailyQueue && reportNameID !== 'CdrQueue');
+		$('#minBillSecContainer').toggle(!isDailyQueue && reportNameID !== 'CdrQueue');
+		$('#legacyFilterContainer, #globalsearch, #createExcelButton, #downloadRecords').toggle(!isDailyQueue);
+		$('#dailyQueueFilterContainer').css('display', isDailyQueue ? 'flex' : 'none');
+		if (isDailyQueue) {
+			ModuleExtendedCDRs.setDailyQueueState('empty');
+		} else {
+			$('#createPdfButton').removeClass('disabled');
 		}
 
 		let variantName = '';
@@ -797,6 +849,9 @@ const ModuleExtendedCDRs = {
 		});
 
 		ModuleExtendedCDRs.updateSettings();
+		if (picker && isDailyQueue !== wasDailyQueue) {
+			ModuleExtendedCDRs.initializeDateRangeSelector(true);
+		}
 	},
 	updateSettings(){
 		ModuleExtendedCDRs.tablesInitialized = false;
@@ -809,6 +864,25 @@ const ModuleExtendedCDRs = {
 			settings = JSON.parse(decodeURIComponent($(`a[data-variant-id="${currentVariantId}"][data-report-id="${reportNameID}"]`).attr('data-search-text')));
 		}
 		
+		if (ModuleExtendedCDRs.isDailyQueueReport()) {
+			const period = $('#pDateRangeSelector').val() || settings.dateRangeSelector;
+			const periods = ModuleExtendedCDRs.getStandardPeriods();
+			const dates = ModuleExtendedCDRs.parseReportDateRange(period)
+				|| (Array.isArray(periods[period]) ? periods[period] : periods.cal_Yesterday);
+			ModuleExtendedCDRs.setReportDateRange(dates);
+			const $filter = $('#dailyQueueFilter');
+			const queryFilter = $('#pAdditionalFilterString').val();
+			const filters = ModuleExtendedCDRs.queueFilterValues(queryFilter === '-' ? settings.additionalFilter : queryFilter);
+			$filter.dropdown('setting', 'onChange', function() {});
+			$filter.dropdown('clear');
+			$filter.dropdown('set selected', filters);
+			$filter.dropdown('setting', 'onChange', ModuleExtendedCDRs.applyFilter);
+			const excludeShortCalls = settings.excludeShortCalls === true;
+			$('#excludeShortCalls').prop('checked', excludeShortCalls);
+			$('#dailyQueueShortToggle').toggleClass('checked', excludeShortCalls);
+			return;
+		}
+
 		// Update minBillSec field
 		let minBillSec = 0;
 		let minBillSecComp = '>';
@@ -907,9 +981,11 @@ const ModuleExtendedCDRs = {
 	/**
 	 * Shows a set of call records when a row is clicked.
 	 * @param {Array} data - The row data.
+	 * @param {string} id - The id of the parent row.
+	 * @param {string} idPrefix - Keeps element ids unique when a second journal is on the page.
 	 * @returns {string} The HTML representation of the call records.
 	 */
-	showRecords(data, id) {
+	showRecords(data, id, idPrefix = '') {
 		let htmlPlayer = '';
 		data[4].forEach((record, i) => {
 			let srcAudio = '';
@@ -953,10 +1029,10 @@ const ModuleExtendedCDRs = {
 					  <i class="ui icon download" data-value="${srcDownloadAudio}" onclick="ModuleExtendedCDRs.audioPlayHandler(event)"></i>
 					</div>
 				  </div>
-				  <audio preload="metadata" id="audio-player-${record.id}" src="${srcAudio}" onplay="ModuleExtendedCDRs.audioPlayHandler(event)"></audio>` : `<span>${record.billsec}</span>`;
+				  <audio preload="metadata" id="audio-player-${idPrefix}${record.id}" src="${srcAudio}" onplay="ModuleExtendedCDRs.audioPlayHandler(event)"></audio>` : `<span>${record.billsec}</span>`;
 
 			htmlPlayer +=`
-			<tr id="${record.id}" data-row-id="${id}-detailed" class="warning detailed odd shown" role="row">
+			<tr id="${idPrefix}${record.id}" data-row-id="${id}-detailed" class="warning detailed odd shown" role="row">
 				<td></td>
 				<td class="right aligned">${record.start}</td>
 				<td data-phone="${record.src_num}" class="right aligned need-update">${record.src_num}</td>
@@ -970,6 +1046,42 @@ const ModuleExtendedCDRs = {
 			</tr>`
 		});
 		return htmlPlayer;
+	},
+	/**
+	 * Opens or closes the call records under a journal row.
+	 * @param {jQuery} tr - The journal row.
+	 * @param {Array} rowData - The row data.
+	 * @param {string} idPrefix - The prefix for ids of the added rows and players.
+	 */
+	toggleCallRecords(tr, rowData, idPrefix = '') {
+		if (tr.hasClass('shown')) {
+			// This row is already open - close it
+			$('tr[data-row-id="'+tr.attr('id')+'-detailed"').remove();
+			tr.removeClass('shown');
+		} else {
+			// Open this row
+			tr.after(ModuleExtendedCDRs.showRecords(rowData, tr.attr('id'), idPrefix));
+			tr.addClass('shown');
+			$('tr[data-row-id="'+tr.attr('id')+'-detailed"').each((index, playerRow) => {
+				const id = $(playerRow).attr('id');
+				// Rows without a recording have no <audio> element; CDRPlayer would throw.
+				if (document.getElementById(`audio-player-${id}`)) {
+					new CDRPlayer(id);
+				}
+			});
+			Extensions.updatePhonesRepresent('need-update');
+
+			listenedIDs.forEach(function(id) {
+				let element = $(`[id="${id}"]`);
+				if (element.length) {
+					element.removeClass('warning').addClass('positive');
+				}
+				element = $(`[data-row-id="${id}"]`);
+				if (element.length) {
+					element.removeClass('warning').addClass('positive');
+				}
+			});
+		}
 	},
 	audioPlayHandler(event) {
 		let detailRow = $(event.target).closest('tr');
@@ -1114,11 +1226,15 @@ const ModuleExtendedCDRs = {
 	/**
 	 * Initializes the date range selector.
 	 */
-	initializeDateRangeSelector() {
-
+	initializeDateRangeSelector(useCurrentRange = false) {
+		const isDailyQueue = ModuleExtendedCDRs.isDailyQueueReport();
 		const period = ModuleExtendedCDRs.$dateRangeSelector.attr('data-def-value');
 		let defPeriod = [moment(),moment()];
-		if(period !== '' && period !== undefined){
+		if (isDailyQueue || useCurrentRange) {
+			const periods = ModuleExtendedCDRs.getStandardPeriods();
+			defPeriod = ModuleExtendedCDRs.parseReportDateRange(ModuleExtendedCDRs.$dateRangeSelector.val())
+				|| (isDailyQueue ? periods.cal_Yesterday : periods.cal_Today);
+		} else if(period !== '' && period !== undefined){
 			if($('#pDateRangeSelector').val() === period){
 				const [startStr, endStr] = period.split(' - ');
 				defPeriod = [moment(startStr, 'DD/MM/YYYY'),  moment(endStr, 'DD/MM/YYYY')];
@@ -1135,6 +1251,9 @@ const ModuleExtendedCDRs = {
 			[globalTranslate.repModuleExtendedCDRs_cdr_cal_Today]: [moment(), moment()],
 			[globalTranslate.repModuleExtendedCDRs_cdr_cal_Yesterday]: [moment().subtract(1, 'days'), moment().subtract(1, 'days')],
 			[globalTranslate.repModuleExtendedCDRs_cdr_cal_LastWeek]: [moment().subtract(6, 'days'), moment()],
+			...(isDailyQueue ? {
+				[$('#DailyQueueResults-table-div').attr('data-week-label')]: ModuleExtendedCDRs.getStandardPeriods().cal_PreviousCalendarWeek,
+			} : {}),
 			[globalTranslate.repModuleExtendedCDRs_cdr_cal_Last30Days]: [moment().subtract(29, 'days'), moment()],
 			[globalTranslate.repModuleExtendedCDRs_cdr_cal_ThisMonth]: [moment().startOf('month'), moment().endOf('month')],
 			[globalTranslate.repModuleExtendedCDRs_cdr_cal_LastMonth]: [moment().subtract(1, 'month').startOf('month'), moment().subtract(1, 'month').endOf('month')],
@@ -1161,6 +1280,29 @@ const ModuleExtendedCDRs = {
 			options,
 			ModuleExtendedCDRs.cbDateRangeSelectorOnSelect,
 		);
+		if (isDailyQueue || useCurrentRange) {
+			ModuleExtendedCDRs.setReportDateRange(defPeriod);
+		}
+	},
+
+	parseReportDateRange(value) {
+		const parts = String(value || '').split(' - ');
+		if (parts.length !== 2) {
+			return null;
+		}
+		const dates = parts.map(part => moment(part, 'DD/MM/YYYY', true));
+		return dates[0].isValid() && dates[1].isValid() && !dates[1].isBefore(dates[0]) ? dates : null;
+	},
+
+	setReportDateRange([start, end]) {
+		const $range = ModuleExtendedCDRs.$dateRangeSelector;
+		const picker = $range.data('daterangepicker');
+		if (picker) {
+			picker.setStartDate(start);
+			picker.setEndDate(end);
+		}
+		$range.attr({'data-start': start.format('YYYY/MM/DD'), 'data-end': end.format('YYYY/MM/DD')});
+		$range.val(`${start.format('DD/MM/YYYY')} - ${end.format('DD/MM/YYYY')}`);
 	},
 	/**
 	 * Handles the date range selector select event.
@@ -1197,12 +1339,16 @@ const ModuleExtendedCDRs = {
 		if (!ModuleExtendedCDRs.hasSelectedConversationEmployee()) {
 			$('#onlyEmployeeConversations').prop('checked', false);
 		}
-		$('#employeeConversationControl').toggle($('#currentReportNameID').val() !== 'CdrQueue');
+		$('#employeeConversationControl').toggle(!ModuleExtendedCDRs.isDailyQueueReport() && $('#currentReportNameID').val() !== 'CdrQueue');
 	},
 
 	applyFilter()
 	{
-		ModuleExtendedCDRs.updateEmployeeConversationControl();
+		if (ModuleExtendedCDRs.isDailyQueueReport()) {
+			ModuleExtendedCDRs.cancelDailyQueueRequest();
+		} else {
+			ModuleExtendedCDRs.updateEmployeeConversationControl();
+		}
 		// Debounce: cancel previous timer and set new one
 		if (ModuleExtendedCDRs.applyFilterTimer) {
 			clearTimeout(ModuleExtendedCDRs.applyFilterTimer);
@@ -1217,6 +1363,10 @@ const ModuleExtendedCDRs = {
 	 */
 	applyFilterInternal()
 	{
+		if (ModuleExtendedCDRs.isDailyQueueReport()) {
+			ModuleExtendedCDRs.loadDailyQueueResults();
+			return;
+		}
 		// Prevent concurrent execution
 		if (ModuleExtendedCDRs.applyFilterRunning) {
 			return;
@@ -1253,34 +1403,7 @@ const ModuleExtendedCDRs = {
 					if(row.length === 0){
 						return;
 					}
-					if (tr.hasClass('shown')) {
-						// This row is already open - close it
-						$('tr[data-row-id="'+tr.attr('id')+'-detailed"').remove();
-						tr.removeClass('shown');
-					} else {
-						// Open this row
-						tr.after(ModuleExtendedCDRs.showRecords(row.data() , tr.attr('id')));
-						tr.addClass('shown');
-						$('tr[data-row-id="'+tr.attr('id')+'-detailed"').each((index, playerRow) => {
-							const id = $(playerRow).attr('id');
-							// Rows without a recording have no <audio> element; CDRPlayer would throw.
-							if (document.getElementById(`audio-player-${id}`)) {
-								new CDRPlayer(id);
-							}
-						});
-						Extensions.updatePhonesRepresent('need-update');
-
-						listenedIDs.forEach(function(id) {
-							let element = $(`[id="${id}"]`);
-							if (element.length) {
-								element.removeClass('warning').addClass('positive');
-							}
-							element = $(`[data-row-id="${id}"]`);
-							if (element.length) {
-								element.removeClass('warning').addClass('positive');
-							}
-						});
-					}
+					ModuleExtendedCDRs.toggleCallRecords(tr, row.data());
 				});
 
 			}
@@ -1307,17 +1430,295 @@ const ModuleExtendedCDRs = {
 		ModuleExtendedCDRs.$globalSearch.closest('div').addClass('loading');
 	},
 
+	queueFilterValues(values) {
+		return String(values || '').split(/[,\s]+/).filter(value => /^queue_[a-zA-Z0-9_-]{1,100}$/.test(value));
+	},
+
+	setDailyQueueState(state) {
+		const $status = $('#dailyQueueStatus');
+		$status.find('[data-state]').hide().filter(`[data-state="${state}"]`).show();
+		$status.toggle(state !== 'results').toggleClass('negative', state === 'error');
+		$('#dailyQueueResultsContent').toggle(state === 'results');
+		// The file repeats the numbers on the screen, so there is nothing to export without them.
+		$('#createPdfButton').toggleClass('disabled', state !== 'results');
+		$('#dailyQueueExportError').hide();
+	},
+
+	cancelDailyQueueRequest() {
+		const request = ModuleExtendedCDRs.dailyQueueRequest;
+		ModuleExtendedCDRs.dailyQueueRequest = null;
+		if (request) {
+			request.abort();
+		}
+	},
+
+	loadDailyQueueResults() {
+		ModuleExtendedCDRs.cancelDailyQueueRequest();
+		if (!ModuleExtendedCDRs.parseReportDateRange(ModuleExtendedCDRs.$dateRangeSelector.val())) {
+			ModuleExtendedCDRs.setDailyQueueState('empty');
+			return;
+		}
+		ModuleExtendedCDRs.setDailyQueueState('loading');
+		const searchText = ModuleExtendedCDRs.getSearchText();
+		const period = ModuleExtendedCDRs.$dateRangeSelector.val();
+		// Reuse the queue-report action already allowed by the admin ACL.
+		const request = $.ajax({
+			url: `${globalRootUrl}${idUrl}/getCdrQueue`,
+			type: 'POST',
+			dataType: 'json',
+			data: {
+				reportNameID: ModuleExtendedCDRs.dailyQueueReportId,
+				'search[value]': searchText,
+			},
+		});
+		ModuleExtendedCDRs.dailyQueueRequest = request;
+		request.done(response => {
+			if (ModuleExtendedCDRs.dailyQueueRequest === request) {
+				// The journal must open the same selection the shown numbers were built from.
+				ModuleExtendedCDRs.dailyQueueShown = {searchText, period};
+				ModuleExtendedCDRs.renderDailyQueueResults(response);
+			}
+		}).fail(() => {
+			if (ModuleExtendedCDRs.dailyQueueRequest === request) {
+				ModuleExtendedCDRs.setDailyQueueState('error');
+			}
+		}).always(() => {
+			if (ModuleExtendedCDRs.dailyQueueRequest === request) {
+				ModuleExtendedCDRs.dailyQueueRequest = null;
+			}
+		});
+	},
+
+	renderDailyQueueResults(response) {
+		const metrics = ['received', 'accepted', 'transferred', 'lost'];
+		const validHours = values => Array.isArray(values) && values.length === 24
+			&& values.every(value => Number.isFinite(value) && value >= 0);
+		if (!response || response.error || !response.summary || !Number.isFinite(response.summary.received)
+			|| !validHours(response.hours) || !response.hourly
+			|| !metrics.every(metric => validHours(response.hourly[metric]))
+			|| typeof response.timeZone !== 'string') {
+			ModuleExtendedCDRs.setDailyQueueState('error');
+			return;
+		}
+
+		const {summary, hourly, timeZone} = response;
+		const max = Math.max(...metrics.map(metric => Math.max(...hourly[metric])));
+		if (summary.received === 0 && max === 0) {
+			ModuleExtendedCDRs.setDailyQueueState('no-data');
+			return;
+		}
+		const scale = max || 1;
+		$('#dailyQueueSummary td[data-metric]').each(function() {
+			const $cell = $(this);
+			const metric = $cell.attr('data-metric');
+			const value = summary[metric];
+			const isAverage = metric.indexOf('avg') === 0;
+			if (!Number.isFinite(value) || (value === 0 && !isAverage)) {
+				$cell.text(Number.isFinite(value) ? '0' : '—');
+				return;
+			}
+			const label = ModuleExtendedCDRs.dailyQueueLabel(metric);
+			const hint = globalTranslate.repModuleExtendedCDRs_DailyQueueResults_ShowCalls;
+			$cell.empty().append($('<button>', {
+				type: 'button', class: 'daily-queue-drill', title: hint, 'aria-label': `${label}: ${value.toLocaleString()}. ${hint}`,
+			}).text(value.toLocaleString()).on('click', () => ModuleExtendedCDRs.openDailyQueueCalls(metric)));
+		});
+		$('#dailyQueueTimeZone').text(timeZone);
+		$('#dailyQueueHourMax').text(scale.toLocaleString());
+
+		const $chart = $('#dailyQueueHourlyChart');
+		const $hourValue = $('#dailyQueueHourValue');
+		const $buckets = $('#dailyQueueHourBuckets').empty();
+		const $tableHead = $('#dailyQueueHourTableHead');
+		$tableHead.children().slice(1).remove();
+		const rows = metrics.map(metric => $(`#dailyQueueHourTable [data-series="${metric}"]`));
+		rows.forEach($row => $row.children('td').remove());
+		const labels = rows.map($row => $row.children('th').text().trim());
+		const legendValues = metrics.map(metric => $chart.find(`[data-hour-value="${metric}"]`));
+		metrics.slice(1).forEach(metric => {
+			const points = hourly[metric].map((value, hour) => `${hour + 0.5},${100 - 100 * value / scale}`);
+			$chart.find(`[data-series="${metric}"]`).attr('d', `M${points.join('L')}`);
+		});
+
+		const buckets = [];
+		let hovered = null;
+		const updateHour = () => {
+			const focused = buckets.find(bucket => bucket.element === document.activeElement);
+			const selected = hovered || focused;
+			$buckets.children('.active').removeClass('active');
+			if (selected) {
+				$(selected.element).addClass('active');
+			}
+			$hourValue.text(selected ? selected.label : '');
+			legendValues.forEach(($value, index) => $value.text(selected ? selected.values[index] : ''));
+		};
+		hourly.received.forEach((count, hour) => {
+			const label = `${hour < 10 ? '0' : ''}${hour}:00`;
+			const values = metrics.map(metric => hourly[metric][hour].toLocaleString());
+			const hint = `${label} — ${labels.map((name, index) => `${name}: ${values[index]}`).join('; ')}`;
+			const $bucket = $('<button>', {type: 'button', class: 'daily-queue-bucket', 'aria-label': hint, tabindex: hour === 0 ? 0 : -1});
+			$bucket.append($('<span>', {class: 'daily-queue-bar', 'aria-hidden': 'true'}).css('height', `${100 * count / scale}%`));
+			const bucket = {element: $bucket[0], label, values};
+			buckets.push(bucket);
+			$bucket.on('mouseenter', () => { hovered = bucket; updateHour(); })
+				.on('mouseleave', () => { hovered = null; updateHour(); })
+				.on('focus', () => {
+					$buckets.children().attr('tabindex', -1);
+					$bucket.attr('tabindex', 0);
+					updateHour();
+				})
+				.on('blur', () => updateHour())
+				.on('click', () => bucket.element.focus())
+				.on('keydown', event => {
+					let next = hour;
+					switch (event.key) {
+						case 'ArrowLeft': next = Math.max(0, hour - 1); break;
+						case 'ArrowRight': next = Math.min(23, hour + 1); break;
+						case 'Home': next = 0; break;
+						case 'End': next = 23; break;
+						default: return;
+					}
+					event.preventDefault();
+					hovered = null;
+					buckets[next].element.focus();
+				});
+			$buckets.append($bucket);
+			$tableHead.append($('<th>', {scope: 'col', class: 'right aligned'}).text(label));
+			// Zeros are shown as dashes so that busy hours stand out.
+			rows.forEach(($row, index) => $row.append($('<td>', {class: 'right aligned'})
+				.text(hourly[metrics[index]][hour] === 0 ? '-' : values[index])));
+		});
+		updateHour();
+		ModuleExtendedCDRs.setDailyQueueState('results');
+	},
+
+	dailyQueueLabel(metric) {
+		return globalTranslate[`repModuleExtendedCDRs_DailyQueueResults_${metric.charAt(0).toUpperCase()}${metric.slice(1)}`] || metric;
+	},
+
+	/** Detached audio elements keep playing, so stop them before their rows are removed. */
+	stopDailyQueueAudio() {
+		$('#dailyQueueCallsTable audio').each((index, audio) => audio.pause());
+	},
+
+	/**
+	 * Opens the simplified call journal behind a summary number.
+	 * @param {string} metric - The summary metric.
+	 */
+	openDailyQueueCalls(metric) {
+		const {searchText, period} = ModuleExtendedCDRs.dailyQueueShown;
+		ModuleExtendedCDRs.dailyQueueCallsQuery = {metric, searchText};
+		$('#dailyQueueCallsTitle').text(ModuleExtendedCDRs.dailyQueueLabel(metric));
+		$('#dailyQueueCallsPeriod').text(period);
+		$('#dailyQueueCallsCount').text('');
+		$('#dailyQueueCallsExportError').hide();
+		$('#dailyQueueCallsModal').modal({
+			autofocus: false,
+			onHidden: ModuleExtendedCDRs.stopDailyQueueAudio,
+		}).modal('show');
+
+		const $table = $('#dailyQueueCallsTable');
+		if ($.fn.DataTable.isDataTable($table)) {
+			$table.DataTable().clear().page(0).draw();
+			return;
+		}
+		$table.DataTable({
+			serverSide: true,
+			processing: true,
+			searching: false,
+			ordering: false,
+			info: false,
+			autoWidth: false,
+			pageLength: 10,
+			sDom: 'rtip',
+			columnDefs: [{defaultContent: '-', targets: '_all'}],
+			language: SemanticLocalization.dataTableLocalisation,
+			ajax(data, callback) {
+				const query = ModuleExtendedCDRs.dailyQueueCallsQuery;
+				const $error = $('#dailyQueueCallsError').hide();
+				$('#dailyQueueCallsCount').text('');
+				$.ajax({
+					url: `${globalRootUrl}${idUrl}/getCdrQueue`,
+					type: 'POST',
+					dataType: 'json',
+					data: {
+						reportNameID: ModuleExtendedCDRs.dailyQueueReportId,
+						metric: query.metric,
+						draw: data.draw,
+						start: data.start,
+						length: data.length,
+						'search[value]': query.searchText,
+					},
+				}).done(json => {
+					if (ModuleExtendedCDRs.dailyQueueCallsQuery !== query) {
+						return;
+					}
+					if (!json || json.error || !Array.isArray(json.data)) {
+						$error.show();
+						callback({draw: data.draw, data: [], recordsTotal: 0, recordsFiltered: 0});
+						return;
+					}
+					// The full journal may hold the same calls: keep row ids unique.
+					json.data.forEach(row => { row.DT_RowId = `dq-${row.DT_RowId}`; });
+					// Only "received" counts queue entries, every other number counts calls.
+					const countText = query.metric === 'received'
+						? globalTranslate.repModuleExtendedCDRs_DailyQueueResults_CallsCount
+						: globalTranslate.repModuleExtendedCDRs_DailyQueueResults_CallsOnlyCount;
+					$('#dailyQueueCallsCount').text(countText
+						.replace('%entries%', json.entries.toLocaleString())
+						.replace('%calls%', json.recordsTotal.toLocaleString()));
+					ModuleExtendedCDRs.dailyQueueCallsTotal = json.recordsTotal;
+					callback(json);
+				}).fail(() => {
+					if (ModuleExtendedCDRs.dailyQueueCallsQuery === query) {
+						$error.show();
+						callback({draw: data.draw, data: [], recordsTotal: 0, recordsFiltered: 0});
+					}
+				});
+			},
+			createdRow(row, data) {
+				ModuleExtendedCDRs.tableInitDataCallDetails.data.createdRow(row, data);
+				// The link to the Asterisk log belongs to the full journal.
+				$('i[data-ids]', row).remove();
+				$('td', row).eq(7).text(ModuleExtendedCDRs.dailyQueueLabel(data.outcome));
+			},
+			preDrawCallback: ModuleExtendedCDRs.stopDailyQueueAudio,
+			drawCallback() {
+				Extensions.updatePhonesRepresent('need-update');
+				$('#dailyQueueCallsModal').modal('refresh');
+			},
+		});
+		$table.on('click', 'tbody > tr[id^="dq-"]:not([data-row-id])', event => {
+			const tr = $(event.currentTarget);
+			const rowData = $table.DataTable().row(tr).data();
+			if (rowData) {
+				ModuleExtendedCDRs.toggleCallRecords(tr, rowData, 'dq-');
+			}
+		});
+	},
+
 	getSearchText(retStandardPeriod = false, disableGlobalSearch = false) {
-		let dateRangeSelector = '';
-		if(retStandardPeriod === true){
-			let periods = ModuleExtendedCDRs.getStandardPeriods();
-			$.each(periods,function(index,value){
-				if(ModuleExtendedCDRs.$dateRangeSelector.val() ===  `${value[0].format('DD/MM/YYYY')} - ${value[1].format('DD/MM/YYYY')}`){
+		const isDailyQueue = ModuleExtendedCDRs.isDailyQueueReport();
+		const currentDateRange = ModuleExtendedCDRs.$dateRangeSelector.val();
+		let dateRangeSelector = retStandardPeriod && !isDailyQueue ? '' : currentDateRange;
+		if (retStandardPeriod) {
+			const periods = ModuleExtendedCDRs.getStandardPeriods();
+			$.each(periods, function(index, value) {
+				if (!isDailyQueue && index === 'cal_PreviousCalendarWeek') {
+					return;
+				}
+				if (currentDateRange === `${value[0].format('DD/MM/YYYY')} - ${value[1].format('DD/MM/YYYY')}`) {
 					dateRangeSelector = index;
 				}
 			});
-		}else{
-			dateRangeSelector = ModuleExtendedCDRs.$dateRangeSelector.val();
+		}
+
+		if (isDailyQueue) {
+			return JSON.stringify({
+				dateRangeSelector,
+				additionalFilter: ModuleExtendedCDRs.queueFilterValues($('#dailyQueueFilter').dropdown('get value')).join(' '),
+				excludeShortCalls: $('#excludeShortCalls').is(':checked'),
+			});
 		}
 
 		let reportNameID = $('#currentReportNameID').val();
@@ -1344,6 +1745,7 @@ const ModuleExtendedCDRs = {
 			'cal_Today': [moment(), moment()],
 			'cal_Yesterday': [moment().subtract(1, 'days'), moment().subtract(1, 'days')],
 			'cal_LastWeek': [moment().subtract(6, 'days'), moment()],
+			'cal_PreviousCalendarWeek': [moment().subtract(1, 'week').startOf('isoWeek'), moment().subtract(1, 'week').endOf('isoWeek')],
 			'cal_Last30Days': [moment().subtract(29, 'days'), moment()],
 			'cal_ThisMonth': [moment().startOf('month'), moment().endOf('month')],
 			'cal_LastMonth': [moment().subtract(1, 'month').startOf('month'), moment().subtract(1, 'month').endOf('month')],
@@ -1370,11 +1772,13 @@ const ModuleExtendedCDRs = {
 			let parent = $(`a[data-variant-id="${currentVariantId}"][data-report-id="${reportId}"]`);
 			data.variantName = parent.find('div.title').text().trim();
 
-			data.sendingScheduledReport = parent.attr('data-sending-scheduled-report').trim();
-			data.dateMonth = parent.attr('data-date-month').trim();
-			data.day = parent.attr('data-day').trim();
-			data.time = parent.attr('data-time').trim();
-			data.email = parent.attr('data-email').trim();
+			if (reportId !== ModuleExtendedCDRs.dailyQueueReportId) {
+				data.sendingScheduledReport = parent.attr('data-sending-scheduled-report').trim();
+				data.dateMonth = parent.attr('data-date-month').trim();
+				data.day = parent.attr('data-day').trim();
+				data.time = parent.attr('data-time').trim();
+				data.email = parent.attr('data-email').trim();
+			}
 		}
 
 		$.ajax({
@@ -1402,16 +1806,56 @@ const ModuleExtendedCDRs = {
 		});
 	},
 
-	startCreateExcelPDF(type) {
+	getReportTitle() {
 		const reportNameID 	   = $('#currentReportNameID').val();
 		const currentVariantId = $('#currentVariantId').val();
-		let title = '';
 		if(currentVariantId === ''){
-			title= $(`#${$('#currentReportNameID').val()} div.content`).text().trim();
-		}else{
-			title=$(`a[data-variant-id="${currentVariantId}"][data-report-id="${reportNameID}"] div.title`).text().trim();
+			return $(`#${reportNameID} div.content`).text().trim();
 		}
+		return $(`a[data-variant-id="${currentVariantId}"][data-report-id="${reportNameID}"] div.title`).text().trim();
+	},
 
+	/**
+	 * Exports the numbers on the screen, or all calls behind one of them.
+	 * @param {jQuery} $button - The pressed button.
+	 * @param {string} type - "pdf" or "xlsx".
+	 * @param {string} metric - The summary metric; empty for the report itself.
+	 */
+	exportDailyQueue($button, type, metric = '') {
+		const $error = metric === '' ? $('#dailyQueueExportError') : $('#dailyQueueCallsExportError');
+		const showError = key => $error.text(globalTranslate[`repModuleExtendedCDRs_DailyQueueResults_${key}`]).show();
+		$error.hide();
+		if ($button.hasClass('loading') || $button.hasClass('disabled')) {
+			return;
+		}
+		if (metric !== '' && type === 'pdf' && ModuleExtendedCDRs.dailyQueueCallsTotal > ModuleExtendedCDRs.dailyQueuePdfMaxCalls) {
+			showError('ExportPdfLimit');
+			return;
+		}
+		const params = {
+			reportNameID: ModuleExtendedCDRs.dailyQueueReportId,
+			type,
+			search: ModuleExtendedCDRs.dailyQueueShown.searchText,
+			title: ModuleExtendedCDRs.getReportTitle(),
+		};
+		if (metric !== '') {
+			params.metric = metric;
+		}
+		$button.addClass('loading');
+		ModuleExtendedCDRs.authenticatedDownload(
+			`${window.location.origin}/pbxcore/api/modules/${className}/exportHistory?${$.param(params)}`,
+			`queue-results.${type}`,
+		).then(success => {
+			$button.removeClass('loading');
+			if (!success) {
+				showError('ExportError');
+			}
+		});
+	},
+
+	startCreateExcelPDF(type) {
+		const reportNameID = $('#currentReportNameID').val();
+		const title = ModuleExtendedCDRs.getReportTitle();
 		const encodedSearch = encodeURIComponent(ModuleExtendedCDRs.getSearchText());
 		const url = `${window.location.origin}/pbxcore/api/modules/${className}/exportHistory?reportNameID=${reportNameID}&type=${type}&search=${encodedSearch}&title=`+encodeURIComponent(title);
 		ModuleExtendedCDRs.authenticatedDownload(url, `report.${type}`);
@@ -1423,7 +1867,7 @@ const ModuleExtendedCDRs = {
 	 *
 	 * @param {string} url
 	 * @param {string} fallbackFilename
-	 * @returns {Promise<void>}
+	 * @returns {Promise<boolean>} Whether the file was received.
 	 */
 	authenticatedDownload(url, fallbackFilename = 'download') {
 		const headers = {};
@@ -1466,8 +1910,10 @@ const ModuleExtendedCDRs = {
 			link.click();
 			link.remove();
 			URL.revokeObjectURL(blobUrl);
+			return true;
 		}).catch(error => {
 			console.error('Authenticated download failed', error);
+			return false;
 		});
 	},
 

@@ -255,6 +255,12 @@ class ModuleExtendedCDRsController extends BaseController
                 'isMain' => 0,
                 'variantName' => Util::translate('repModuleExtendedCDRs_'.ReportSettings::REPORT_QUEUES)
             ],
+            ReportSettings::REPORT_DAILY_QUEUE_RESULTS => [
+                'searchText' => '{"dateRangeSelector":"cal_Yesterday"}',
+                'minBillSec' => 0,
+                'isMain' => 0,
+                'variantName' => Util::translate('repModuleExtendedCDRs_'.ReportSettings::REPORT_DAILY_QUEUE_RESULTS)
+            ],
         ];
         $filterVariantReport = [
             'userID=:userID:',
@@ -267,6 +273,7 @@ class ModuleExtendedCDRsController extends BaseController
         $resultVariants      = [
             ReportSettings::REPORT_MAIN => [],
             ReportSettings::REPORT_OUTGOING_EMPLOYEE_CALLS => [],
+            ReportSettings::REPORT_DAILY_QUEUE_RESULTS => [],
         ];
         foreach ($variants as $variant){
             $variant['searchText'] = rawurlencode($variant['searchText']);
@@ -547,7 +554,9 @@ class ModuleExtendedCDRsController extends BaseController
             $report->variantId = $variantId;
             $report->isMain = true;
             $report->sendingScheduledReport = 0;
-            $report->searchText = '{"dateRangeSelector":"cal_ThisMonth","globalSearch":"","typeCall":"all-calls","additionalFilter":""}';
+            $report->searchText = $reportNameID === ReportSettings::REPORT_DAILY_QUEUE_RESULTS
+                ? '{"dateRangeSelector":"cal_Yesterday"}'
+                : '{"dateRangeSelector":"cal_ThisMonth","globalSearch":"","typeCall":"all-calls","additionalFilter":""}';
             $report->save();
         }
     }
@@ -603,6 +612,7 @@ class ModuleExtendedCDRsController extends BaseController
         // Enforce it here too: report2email runs in CLI, so a restricted user could otherwise
         // schedule a report and receive data outside of their ACL scope.
         $reportData->sendingScheduledReport = ($accessData['fullAccess'] ?? '0') === '1'
+            && $reportNameID !== ReportSettings::REPORT_DAILY_QUEUE_RESULTS
             ? ($this->request->getPost('sendingScheduledReport')??'0')
             : '0';
         $reportData->dateMonth = $this->request->getPost('dateMonth')??'';
@@ -640,8 +650,57 @@ class ModuleExtendedCDRsController extends BaseController
             $this->view->$key = $value;
         }
     }
+    private function getDailyQueueResults(): void
+    {
+        $search = $this->request->get('search');
+        $json = is_array($search) ? ($search['value'] ?? null) : null;
+        $metric = $this->request->get('metric');
+        try {
+            if ($metric !== null && !is_string($metric)) {
+                throw new \InvalidArgumentException('invalid_metric');
+            }
+            $gr = new GetReport();
+            $report = $gr->dailyQueueReport(is_string($json) ? $json : '', $metric)['result'];
+            if ($metric !== null) {
+                $report = $this->dailyQueueCallsPage($gr, $report);
+            }
+            foreach ($report as $key => $value) {
+                $this->view->$key = $value;
+            }
+        } catch (\InvalidArgumentException $e) {
+            $this->response->setStatusCode(400);
+            $this->view->success = false;
+            $this->view->error = 'invalid_filter';
+        } catch (\Throwable $e) {
+            $this->response->setStatusCode(500);
+            $this->view->success = false;
+            $this->view->error = 'report_unavailable';
+        }
+    }
+
+    /** One journal page of the calls behind a summary metric. */
+    private function dailyQueueCallsPage(GetReport $gr, array $selection): array
+    {
+        $offset = max(0, (int)$this->request->get('start'));
+        $length = min(100, max(1, (int)$this->request->get('length')));
+        $page = array_slice($selection['calls'], $offset, $length);
+        $total = count($selection['calls']);
+        return [
+            'draw' => (int)$this->request->get('draw'),
+            'recordsTotal' => $total,
+            'recordsFiltered' => $total,
+            'entries' => $selection['entries'],
+            'data' => iterator_to_array($gr->dailyQueueCallRows($page, true), false),
+        ];
+    }
+
     public function getCdrQueueAction(): void
     {
+        // ModuleUsersUI предоставляет доступ к чтению отчётов через это действие.
+        if ($this->request->get('reportNameID') === ReportSettings::REPORT_DAILY_QUEUE_RESULTS) {
+            $this->getDailyQueueResults();
+            return;
+        }
         $this->view->draw = $this->request->get('draw');
         $searchPhrase     = $this->request->get('search');
         $length           = is_numeric($this->request->get('length'))?(int)$this->request->get('length'):null;

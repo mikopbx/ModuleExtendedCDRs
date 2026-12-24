@@ -1,6 +1,6 @@
-"use strict";
-
 function _typeof(o) { "@babel/helpers - typeof"; return _typeof = "function" == typeof Symbol && "symbol" == typeof Symbol.iterator ? function (o) { return typeof o; } : function (o) { return o && "function" == typeof Symbol && o.constructor === Symbol && o !== Symbol.prototype ? "symbol" : typeof o; }, _typeof(o); }
+function ownKeys(e, r) { var t = Object.keys(e); if (Object.getOwnPropertySymbols) { var o = Object.getOwnPropertySymbols(e); r && (o = o.filter(function (r) { return Object.getOwnPropertyDescriptor(e, r).enumerable; })), t.push.apply(t, o); } return t; }
+function _objectSpread(e) { for (var r = 1; r < arguments.length; r++) { var t = null != arguments[r] ? arguments[r] : {}; r % 2 ? ownKeys(Object(t), !0).forEach(function (r) { _defineProperty(e, r, t[r]); }) : Object.getOwnPropertyDescriptors ? Object.defineProperties(e, Object.getOwnPropertyDescriptors(t)) : ownKeys(Object(t)).forEach(function (r) { Object.defineProperty(e, r, Object.getOwnPropertyDescriptor(t, r)); }); } return e; }
 function _defineProperty(e, r, t) { return (r = _toPropertyKey(r)) in e ? Object.defineProperty(e, r, { value: t, enumerable: !0, configurable: !0, writable: !0 }) : e[r] = t, e; }
 function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == _typeof(i) ? i : i + ""; }
 function _toPrimitive(t, r) { if ("object" != _typeof(t) || !t) return t; var e = t[Symbol.toPrimitive]; if (void 0 !== e) { var i = e.call(t, r || "default"); if ("object" != _typeof(i)) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === r ? String : Number)(t); }
@@ -71,6 +71,12 @@ var ModuleExtendedCDRs = {
   applyFilterTimer: null,
   applyFilterRunning: false,
   tablesInitialized: false,
+  dailyQueueReportId: 'DailyQueueResults',
+  // Must match DailyQueueExport::PDF_MAX_CALLS.
+  dailyQueuePdfMaxCalls: 5000,
+  dailyQueueCallsTotal: 0,
+  dailyQueueRequest: null,
+  legacyDateRange: '',
   tableInitDataOutgoingEmployeeCalls: {
     wasInit: false,
     id: 'OutgoingEmployeeCalls',
@@ -464,10 +470,26 @@ var ModuleExtendedCDRs = {
       }
     });
     $('#content-frame').css('display', 'none');
+    $('#dailyQueueFilter').dropdown({
+      onChange: ModuleExtendedCDRs.applyFilter
+    });
+    $('#excludeShortCalls').on('change', ModuleExtendedCDRs.applyFilter);
+    $('#dailyQueueSummary .daily-queue-metric-help').on('keydown', function (event) {
+      if (event.key === 'Escape') {
+        $(this).addClass('dismissed');
+      }
+    }).on('focusin mouseenter', function () {
+      $(this).removeClass('dismissed');
+    });
     // Окончание форматирования базовой страницы
     //////
     ModuleExtendedCDRs.changeReportVariant();
     ModuleExtendedCDRs.initializeDateRangeSelector();
+    ModuleExtendedCDRs.$dateRangeSelector.on('change.dailyQueueResults', function () {
+      if (ModuleExtendedCDRs.isDailyQueueReport()) {
+        ModuleExtendedCDRs.applyFilter();
+      }
+    });
 
     // Process URL parameters
     ModuleExtendedCDRs.processUrlParameters();
@@ -487,6 +509,9 @@ var ModuleExtendedCDRs = {
       form.form('set value', 'reportNameID', reportId);
       form.form('set value', 'variantId', parent.attr('data-variant-id'));
       form.form('set value', 'title', parent.find('div.content div.title').text().trim());
+      if (reportId === ModuleExtendedCDRs.dailyQueueReportId) {
+        return;
+      }
       form.form('set value', 'minBillSec', parent.attr('data-min-bill-sec'));
       form.form('set value', 'sendingScheduledReport', parent.attr('data-sending-scheduled-report') === '1');
       form.form('set value', 'dateMonth', parent.attr('data-date-month'));
@@ -513,7 +538,7 @@ var ModuleExtendedCDRs = {
         form.form('submit');
         return;
       }
-      if (!form.form('is valid', 'minBillSec')) {
+      if (reportNameID !== ModuleExtendedCDRs.dailyQueueReportId && !form.form('is valid', 'minBillSec')) {
         form.form('submit');
         return;
       }
@@ -629,19 +654,32 @@ var ModuleExtendedCDRs = {
       ModuleExtendedCDRs.applyFilter();
     });
     $('#createExcelButton').on('click', function (e) {
-      ModuleExtendedCDRs.startCreateExcelPDF('xlsx');
+      e.preventDefault();
+      if (!ModuleExtendedCDRs.isDailyQueueReport()) {
+        ModuleExtendedCDRs.startCreateExcelPDF('xlsx');
+      }
     });
     $('#createPdfButton').on('click', function (e) {
-      ModuleExtendedCDRs.startCreateExcelPDF('pdf');
+      e.preventDefault();
+      if (ModuleExtendedCDRs.isDailyQueueReport()) {
+        ModuleExtendedCDRs.exportDailyQueue($(this), 'pdf');
+      } else {
+        ModuleExtendedCDRs.startCreateExcelPDF('pdf');
+      }
+    });
+    $('#dailyQueueCallsModal [data-export]').on('click', function () {
+      ModuleExtendedCDRs.exportDailyQueue($(this), $(this).attr('data-export'), ModuleExtendedCDRs.dailyQueueCallsQuery.metric);
     });
     $('#downloadRecords').on('click', function (e) {
       e.preventDefault();
-      ModuleExtendedCDRs.startRecordingArchive();
+      if (!ModuleExtendedCDRs.isDailyQueueReport()) {
+        ModuleExtendedCDRs.startRecordingArchive();
+      }
     });
     $('#saveSearchSettings').on('click', function (e) {
       ModuleExtendedCDRs.saveSearchSettings();
     });
-    $("div.column h4").on('click', function (e) {
+    $('#menu-reports h4[id]').on('click', function (e) {
       var reportId = $(this).attr('id');
       $("h1.header i.th.icon").popup('hide');
       ModuleExtendedCDRs.tablesInitialized = false;
@@ -727,16 +765,20 @@ var ModuleExtendedCDRs = {
     ModuleExtendedCDRs.updateSettings();
     ModuleExtendedCDRs.applyFilter();
 
-    // Initialize dropdowns except #additionalFilter (it has its own handler)
-    window[className].$dropDowns.not('#additionalFilter').dropdown({
+    // The report filters have their own handlers.
+    window[className].$dropDowns.not('#additionalFilter, #dailyQueueFilter').dropdown({
       onChange: ModuleExtendedCDRs.applyFilter
     });
     window[className].updateSyncState();
     setInterval(window[className].updateSyncState, 5000);
   },
+  isDailyQueueReport: function isDailyQueueReport() {
+    return $('#currentReportNameID').val() === ModuleExtendedCDRs.dailyQueueReportId;
+  },
   changeReportVariant: function changeReportVariant() {
     var reportNameID = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : '';
     var currentVariantId = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : '';
+    var wasDailyQueue = ModuleExtendedCDRs.isDailyQueueReport();
     if (reportNameID === '') {
       reportNameID = $('#currentReportNameID').val();
       currentVariantId = $('#currentVariantId').val();
@@ -745,12 +787,23 @@ var ModuleExtendedCDRs = {
     $("#".concat(reportNameID, "-table-div")).show();
     $('#currentReportNameID').val(reportNameID);
     $('#currentVariantId').val(currentVariantId);
-    if (reportNameID === 'CdrQueue') {
-      $('#typeCall').closest('.ui.column').hide();
-      $('#minBillSecContainer').hide();
+    var isDailyQueue = ModuleExtendedCDRs.isDailyQueueReport();
+    var picker = ModuleExtendedCDRs.$dateRangeSelector.data('daterangepicker');
+    if (picker && isDailyQueue && !wasDailyQueue) {
+      ModuleExtendedCDRs.legacyDateRange = ModuleExtendedCDRs.$dateRangeSelector.val();
+    } else if (picker && !isDailyQueue && wasDailyQueue) {
+      ModuleExtendedCDRs.$dateRangeSelector.val(ModuleExtendedCDRs.legacyDateRange);
+    }
+    ModuleExtendedCDRs.cancelDailyQueueRequest();
+    ModuleExtendedCDRs.$formObj.toggleClass('daily-queue-active', isDailyQueue);
+    $('#typeCall').closest('.ui.column').toggle(!isDailyQueue && reportNameID !== 'CdrQueue');
+    $('#minBillSecContainer').toggle(!isDailyQueue && reportNameID !== 'CdrQueue');
+    $('#legacyFilterContainer, #globalsearch, #createExcelButton, #downloadRecords').toggle(!isDailyQueue);
+    $('#dailyQueueFilterContainer').css('display', isDailyQueue ? 'flex' : 'none');
+    if (isDailyQueue) {
+      ModuleExtendedCDRs.setDailyQueueState('empty');
     } else {
-      $('#typeCall').closest('.ui.column').show();
-      $('#minBillSecContainer').show();
+      $('#createPdfButton').removeClass('disabled');
     }
     var variantName = '';
     if (currentVariantId !== '') {
@@ -764,6 +817,9 @@ var ModuleExtendedCDRs = {
       this.nodeValue = variantName;
     });
     ModuleExtendedCDRs.updateSettings();
+    if (picker && isDailyQueue !== wasDailyQueue) {
+      ModuleExtendedCDRs.initializeDateRangeSelector(true);
+    }
   },
   updateSettings: function updateSettings() {
     ModuleExtendedCDRs.tablesInitialized = false;
@@ -774,6 +830,23 @@ var ModuleExtendedCDRs = {
       settings = JSON.parse(decodeURIComponent($("#".concat(reportNameID)).attr('data-search-text')));
     } else {
       settings = JSON.parse(decodeURIComponent($("a[data-variant-id=\"".concat(currentVariantId, "\"][data-report-id=\"").concat(reportNameID, "\"]")).attr('data-search-text')));
+    }
+    if (ModuleExtendedCDRs.isDailyQueueReport()) {
+      var period = $('#pDateRangeSelector').val() || settings.dateRangeSelector;
+      var periods = ModuleExtendedCDRs.getStandardPeriods();
+      var dates = ModuleExtendedCDRs.parseReportDateRange(period) || (Array.isArray(periods[period]) ? periods[period] : periods.cal_Yesterday);
+      ModuleExtendedCDRs.setReportDateRange(dates);
+      var $filter = $('#dailyQueueFilter');
+      var queryFilter = $('#pAdditionalFilterString').val();
+      var filters = ModuleExtendedCDRs.queueFilterValues(queryFilter === '-' ? settings.additionalFilter : queryFilter);
+      $filter.dropdown('setting', 'onChange', function () {});
+      $filter.dropdown('clear');
+      $filter.dropdown('set selected', filters);
+      $filter.dropdown('setting', 'onChange', ModuleExtendedCDRs.applyFilter);
+      var excludeShortCalls = settings.excludeShortCalls === true;
+      $('#excludeShortCalls').prop('checked', excludeShortCalls);
+      $('#dailyQueueShortToggle').toggleClass('checked', excludeShortCalls);
+      return;
     }
 
     // Update minBillSec field
@@ -800,10 +873,10 @@ var ModuleExtendedCDRs = {
       $('#pDateRangeSelector').val('');
     }
     if (setDate && settings.dateRangeSelector !== undefined && settings.dateRangeSelector !== '') {
-      var periods = ModuleExtendedCDRs.getStandardPeriods();
+      var _periods = ModuleExtendedCDRs.getStandardPeriods();
       var defPeriod = [moment(), moment()];
-      if (periods[settings.dateRangeSelector] !== undefined) {
-        defPeriod = periods[settings.dateRangeSelector];
+      if (_periods[settings.dateRangeSelector] !== undefined) {
+        defPeriod = _periods[settings.dateRangeSelector];
       }
       ModuleExtendedCDRs.$dateRangeSelector.attr('data-start', defPeriod[0].format('YYYY/MM/DD'));
       ModuleExtendedCDRs.$dateRangeSelector.attr('data-end', moment(defPeriod[1].format('YYYYMMDD')).endOf('day').format('YYYY/MM/DD'));
@@ -869,9 +942,12 @@ var ModuleExtendedCDRs = {
   /**
    * Shows a set of call records when a row is clicked.
    * @param {Array} data - The row data.
+   * @param {string} id - The id of the parent row.
+   * @param {string} idPrefix - Keeps element ids unique when a second journal is on the page.
    * @returns {string} The HTML representation of the call records.
    */
   showRecords: function showRecords(data, id) {
+    var idPrefix = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : '';
     var htmlPlayer = '';
     data[4].forEach(function (record, i) {
       var srcAudio = '';
@@ -902,10 +978,46 @@ var ModuleExtendedCDRs = {
       // Render the player only when there is a usable token URL; otherwise show just the
       // duration. A dead player (and an <audio src=""> that resolves to the page URL) is
       // avoided, and new CDRPlayer() is skipped for rows without an audio element.
-      var playerCellInner = srcAudio.length > 0 ? "\n\t\t\t\t  <div class=\"ui horizontal list\" style=\"width: 100%; display: flex; align-items: center;\">\n\t\t\t\t\t<div class=\"item\">\n\t\t\t\t\t  <i class=\"ui icon play\"></i>\n\t\t\t\t\t</div>\n\t\t\t\t\t<div class=\"item\" style=\"margin-left:0; flex-grow: 1;\">\n\t\t\t\t\t  <div class=\"ui range cdr-player\" data-value=\"".concat(record.id, "\"></div>\n\t\t\t\t\t</div>\n\t\t\t\t\t<div class=\"item\">\n\t\t\t\t\t  ").concat(record.billsec, "\n\t\t\t\t\t  <i class=\"ui icon download\" data-value=\"").concat(srcDownloadAudio, "\" onclick=\"ModuleExtendedCDRs.audioPlayHandler(event)\"></i>\n\t\t\t\t\t</div>\n\t\t\t\t  </div>\n\t\t\t\t  <audio preload=\"metadata\" id=\"audio-player-").concat(record.id, "\" src=\"").concat(srcAudio, "\" onplay=\"ModuleExtendedCDRs.audioPlayHandler(event)\"></audio>") : "<span>".concat(record.billsec, "</span>");
-      htmlPlayer += "\n\t\t\t<tr id=\"".concat(record.id, "\" data-row-id=\"").concat(id, "-detailed\" class=\"warning detailed odd shown\" role=\"row\">\n\t\t\t\t<td></td>\n\t\t\t\t<td class=\"right aligned\">").concat(record.start, "</td>\n\t\t\t\t<td data-phone=\"").concat(record.src_num, "\" class=\"right aligned need-update\">").concat(record.src_num, "</td>\n\t\t\t   \t<td data-phone=\"").concat(record.dst_num, "\" class=\"left aligned need-update\">").concat(record.dst_num, "</td>\n\t\t\t\t<td class=\"right aligned\">\t\t\t\n\t\t\t\t</td>\n\t\t\t\t<td class=\"right aligned\">").concat(record.waitTime, "</td>\n\t\t\t\t<td class=\"right aligned\" style=\"padding-right: 3px\">").concat(playerCellInner, "\n\t\t\t\t</td>\n\t\t\t\t<td class=\"right aligned\" data-state-index=\"").concat(record.stateCallIndex, "\">").concat(record.stateCall, "</td>\n\t\t\t</tr>");
+      var playerCellInner = srcAudio.length > 0 ? "\n\t\t\t\t  <div class=\"ui horizontal list\" style=\"width: 100%; display: flex; align-items: center;\">\n\t\t\t\t\t<div class=\"item\">\n\t\t\t\t\t  <i class=\"ui icon play\"></i>\n\t\t\t\t\t</div>\n\t\t\t\t\t<div class=\"item\" style=\"margin-left:0; flex-grow: 1;\">\n\t\t\t\t\t  <div class=\"ui range cdr-player\" data-value=\"".concat(record.id, "\"></div>\n\t\t\t\t\t</div>\n\t\t\t\t\t<div class=\"item\">\n\t\t\t\t\t  ").concat(record.billsec, "\n\t\t\t\t\t  <i class=\"ui icon download\" data-value=\"").concat(srcDownloadAudio, "\" onclick=\"ModuleExtendedCDRs.audioPlayHandler(event)\"></i>\n\t\t\t\t\t</div>\n\t\t\t\t  </div>\n\t\t\t\t  <audio preload=\"metadata\" id=\"audio-player-").concat(idPrefix).concat(record.id, "\" src=\"").concat(srcAudio, "\" onplay=\"ModuleExtendedCDRs.audioPlayHandler(event)\"></audio>") : "<span>".concat(record.billsec, "</span>");
+      htmlPlayer += "\n\t\t\t<tr id=\"".concat(idPrefix).concat(record.id, "\" data-row-id=\"").concat(id, "-detailed\" class=\"warning detailed odd shown\" role=\"row\">\n\t\t\t\t<td></td>\n\t\t\t\t<td class=\"right aligned\">").concat(record.start, "</td>\n\t\t\t\t<td data-phone=\"").concat(record.src_num, "\" class=\"right aligned need-update\">").concat(record.src_num, "</td>\n\t\t\t   \t<td data-phone=\"").concat(record.dst_num, "\" class=\"left aligned need-update\">").concat(record.dst_num, "</td>\n\t\t\t\t<td class=\"right aligned\">\t\t\t\n\t\t\t\t</td>\n\t\t\t\t<td class=\"right aligned\">").concat(record.waitTime, "</td>\n\t\t\t\t<td class=\"right aligned\" style=\"padding-right: 3px\">").concat(playerCellInner, "\n\t\t\t\t</td>\n\t\t\t\t<td class=\"right aligned\" data-state-index=\"").concat(record.stateCallIndex, "\">").concat(record.stateCall, "</td>\n\t\t\t</tr>");
     });
     return htmlPlayer;
+  },
+  /**
+   * Opens or closes the call records under a journal row.
+   * @param {jQuery} tr - The journal row.
+   * @param {Array} rowData - The row data.
+   * @param {string} idPrefix - The prefix for ids of the added rows and players.
+   */
+  toggleCallRecords: function toggleCallRecords(tr, rowData) {
+    var idPrefix = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : '';
+    if (tr.hasClass('shown')) {
+      // This row is already open - close it
+      $('tr[data-row-id="' + tr.attr('id') + '-detailed"').remove();
+      tr.removeClass('shown');
+    } else {
+      // Open this row
+      tr.after(ModuleExtendedCDRs.showRecords(rowData, tr.attr('id'), idPrefix));
+      tr.addClass('shown');
+      $('tr[data-row-id="' + tr.attr('id') + '-detailed"').each(function (index, playerRow) {
+        var id = $(playerRow).attr('id');
+        // Rows without a recording have no <audio> element; CDRPlayer would throw.
+        if (document.getElementById("audio-player-".concat(id))) {
+          new CDRPlayer(id);
+        }
+      });
+      Extensions.updatePhonesRepresent('need-update');
+      listenedIDs.forEach(function (id) {
+        var element = $("[id=\"".concat(id, "\"]"));
+        if (element.length) {
+          element.removeClass('warning').addClass('positive');
+        }
+        element = $("[data-row-id=\"".concat(id, "\"]"));
+        if (element.length) {
+          element.removeClass('warning').addClass('positive');
+        }
+      });
+    }
   },
   audioPlayHandler: function audioPlayHandler(event) {
     var detailRow = $(event.target).closest('tr');
@@ -1020,9 +1132,14 @@ var ModuleExtendedCDRs = {
    * Initializes the date range selector.
    */
   initializeDateRangeSelector: function initializeDateRangeSelector() {
+    var useCurrentRange = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : false;
+    var isDailyQueue = ModuleExtendedCDRs.isDailyQueueReport();
     var period = ModuleExtendedCDRs.$dateRangeSelector.attr('data-def-value');
     var defPeriod = [moment(), moment()];
-    if (period !== '' && period !== undefined) {
+    if (isDailyQueue || useCurrentRange) {
+      var periods = ModuleExtendedCDRs.getStandardPeriods();
+      defPeriod = ModuleExtendedCDRs.parseReportDateRange(ModuleExtendedCDRs.$dateRangeSelector.val()) || (isDailyQueue ? periods.cal_Yesterday : periods.cal_Today);
+    } else if (period !== '' && period !== undefined) {
       if ($('#pDateRangeSelector').val() === period) {
         var _period$split = period.split(' - '),
           _period$split2 = _slicedToArray(_period$split, 2),
@@ -1030,14 +1147,14 @@ var ModuleExtendedCDRs = {
           endStr = _period$split2[1];
         defPeriod = [moment(startStr, 'DD/MM/YYYY'), moment(endStr, 'DD/MM/YYYY')];
       } else {
-        var periods = ModuleExtendedCDRs.getStandardPeriods();
-        if (periods[period] !== undefined) {
-          defPeriod = periods[period];
+        var _periods2 = ModuleExtendedCDRs.getStandardPeriods();
+        if (_periods2[period] !== undefined) {
+          defPeriod = _periods2[period];
         }
       }
     }
     var options = {};
-    options.ranges = _defineProperty(_defineProperty(_defineProperty(_defineProperty(_defineProperty(_defineProperty({}, globalTranslate.repModuleExtendedCDRs_cdr_cal_Today, [moment(), moment()]), globalTranslate.repModuleExtendedCDRs_cdr_cal_Yesterday, [moment().subtract(1, 'days'), moment().subtract(1, 'days')]), globalTranslate.repModuleExtendedCDRs_cdr_cal_LastWeek, [moment().subtract(6, 'days'), moment()]), globalTranslate.repModuleExtendedCDRs_cdr_cal_Last30Days, [moment().subtract(29, 'days'), moment()]), globalTranslate.repModuleExtendedCDRs_cdr_cal_ThisMonth, [moment().startOf('month'), moment().endOf('month')]), globalTranslate.repModuleExtendedCDRs_cdr_cal_LastMonth, [moment().subtract(1, 'month').startOf('month'), moment().subtract(1, 'month').endOf('month')]);
+    options.ranges = _objectSpread(_objectSpread(_defineProperty(_defineProperty(_defineProperty({}, globalTranslate.repModuleExtendedCDRs_cdr_cal_Today, [moment(), moment()]), globalTranslate.repModuleExtendedCDRs_cdr_cal_Yesterday, [moment().subtract(1, 'days'), moment().subtract(1, 'days')]), globalTranslate.repModuleExtendedCDRs_cdr_cal_LastWeek, [moment().subtract(6, 'days'), moment()]), isDailyQueue ? _defineProperty({}, $('#DailyQueueResults-table-div').attr('data-week-label'), ModuleExtendedCDRs.getStandardPeriods().cal_PreviousCalendarWeek) : {}), {}, _defineProperty(_defineProperty(_defineProperty({}, globalTranslate.repModuleExtendedCDRs_cdr_cal_Last30Days, [moment().subtract(29, 'days'), moment()]), globalTranslate.repModuleExtendedCDRs_cdr_cal_ThisMonth, [moment().startOf('month'), moment().endOf('month')]), globalTranslate.repModuleExtendedCDRs_cdr_cal_LastMonth, [moment().subtract(1, 'month').startOf('month'), moment().subtract(1, 'month').endOf('month')]));
     options.alwaysShowCalendars = true;
     options.autoUpdateInput = true;
     options.linkedCalendars = true;
@@ -1057,6 +1174,35 @@ var ModuleExtendedCDRs = {
     options.startDate = defPeriod[0];
     options.endDate = defPeriod[1];
     ModuleExtendedCDRs.$dateRangeSelector.daterangepicker(options, ModuleExtendedCDRs.cbDateRangeSelectorOnSelect);
+    if (isDailyQueue || useCurrentRange) {
+      ModuleExtendedCDRs.setReportDateRange(defPeriod);
+    }
+  },
+  parseReportDateRange: function parseReportDateRange(value) {
+    var parts = String(value || '').split(' - ');
+    if (parts.length !== 2) {
+      return null;
+    }
+    var dates = parts.map(function (part) {
+      return moment(part, 'DD/MM/YYYY', true);
+    });
+    return dates[0].isValid() && dates[1].isValid() && !dates[1].isBefore(dates[0]) ? dates : null;
+  },
+  setReportDateRange: function setReportDateRange(_ref2) {
+    var _ref3 = _slicedToArray(_ref2, 2),
+      start = _ref3[0],
+      end = _ref3[1];
+    var $range = ModuleExtendedCDRs.$dateRangeSelector;
+    var picker = $range.data('daterangepicker');
+    if (picker) {
+      picker.setStartDate(start);
+      picker.setEndDate(end);
+    }
+    $range.attr({
+      'data-start': start.format('YYYY/MM/DD'),
+      'data-end': end.format('YYYY/MM/DD')
+    });
+    $range.val("".concat(start.format('DD/MM/YYYY'), " - ").concat(end.format('DD/MM/YYYY')));
   },
   /**
    * Handles the date range selector select event.
@@ -1092,10 +1238,14 @@ var ModuleExtendedCDRs = {
     if (!ModuleExtendedCDRs.hasSelectedConversationEmployee()) {
       $('#onlyEmployeeConversations').prop('checked', false);
     }
-    $('#employeeConversationControl').toggle($('#currentReportNameID').val() !== 'CdrQueue');
+    $('#employeeConversationControl').toggle(!ModuleExtendedCDRs.isDailyQueueReport() && $('#currentReportNameID').val() !== 'CdrQueue');
   },
   applyFilter: function applyFilter() {
-    ModuleExtendedCDRs.updateEmployeeConversationControl();
+    if (ModuleExtendedCDRs.isDailyQueueReport()) {
+      ModuleExtendedCDRs.cancelDailyQueueRequest();
+    } else {
+      ModuleExtendedCDRs.updateEmployeeConversationControl();
+    }
     // Debounce: cancel previous timer and set new one
     if (ModuleExtendedCDRs.applyFilterTimer) {
       clearTimeout(ModuleExtendedCDRs.applyFilterTimer);
@@ -1108,6 +1258,10 @@ var ModuleExtendedCDRs = {
    * Internal filter application (called after debounce).
    */
   applyFilterInternal: function applyFilterInternal() {
+    if (ModuleExtendedCDRs.isDailyQueueReport()) {
+      ModuleExtendedCDRs.loadDailyQueueResults();
+      return;
+    }
     // Prevent concurrent execution
     if (ModuleExtendedCDRs.applyFilterRunning) {
       return;
@@ -1143,33 +1297,7 @@ var ModuleExtendedCDRs = {
           if (row.length === 0) {
             return;
           }
-          if (tr.hasClass('shown')) {
-            // This row is already open - close it
-            $('tr[data-row-id="' + tr.attr('id') + '-detailed"').remove();
-            tr.removeClass('shown');
-          } else {
-            // Open this row
-            tr.after(ModuleExtendedCDRs.showRecords(row.data(), tr.attr('id')));
-            tr.addClass('shown');
-            $('tr[data-row-id="' + tr.attr('id') + '-detailed"').each(function (index, playerRow) {
-              var id = $(playerRow).attr('id');
-              // Rows without a recording have no <audio> element; CDRPlayer would throw.
-              if (document.getElementById("audio-player-".concat(id))) {
-                new CDRPlayer(id);
-              }
-            });
-            Extensions.updatePhonesRepresent('need-update');
-            listenedIDs.forEach(function (id) {
-              var element = $("[id=\"".concat(id, "\"]"));
-              if (element.length) {
-                element.removeClass('warning').addClass('positive');
-              }
-              element = $("[data-row-id=\"".concat(id, "\"]"));
-              if (element.length) {
-                element.removeClass('warning').addClass('positive');
-              }
-            });
-          }
+          ModuleExtendedCDRs.toggleCallRecords(tr, row.data());
         });
       }
       var table = ModuleExtendedCDRs.$cdrTable.DataTable();
@@ -1194,19 +1322,367 @@ var ModuleExtendedCDRs = {
     }
     ModuleExtendedCDRs.$globalSearch.closest('div').addClass('loading');
   },
+  queueFilterValues: function queueFilterValues(values) {
+    return String(values || '').split(/[,\s]+/).filter(function (value) {
+      return /^queue_[a-zA-Z0-9_-]{1,100}$/.test(value);
+    });
+  },
+  setDailyQueueState: function setDailyQueueState(state) {
+    var $status = $('#dailyQueueStatus');
+    $status.find('[data-state]').hide().filter("[data-state=\"".concat(state, "\"]")).show();
+    $status.toggle(state !== 'results').toggleClass('negative', state === 'error');
+    $('#dailyQueueResultsContent').toggle(state === 'results');
+    // The file repeats the numbers on the screen, so there is nothing to export without them.
+    $('#createPdfButton').toggleClass('disabled', state !== 'results');
+    $('#dailyQueueExportError').hide();
+  },
+  cancelDailyQueueRequest: function cancelDailyQueueRequest() {
+    var request = ModuleExtendedCDRs.dailyQueueRequest;
+    ModuleExtendedCDRs.dailyQueueRequest = null;
+    if (request) {
+      request.abort();
+    }
+  },
+  loadDailyQueueResults: function loadDailyQueueResults() {
+    ModuleExtendedCDRs.cancelDailyQueueRequest();
+    if (!ModuleExtendedCDRs.parseReportDateRange(ModuleExtendedCDRs.$dateRangeSelector.val())) {
+      ModuleExtendedCDRs.setDailyQueueState('empty');
+      return;
+    }
+    ModuleExtendedCDRs.setDailyQueueState('loading');
+    var searchText = ModuleExtendedCDRs.getSearchText();
+    var period = ModuleExtendedCDRs.$dateRangeSelector.val();
+    // Reuse the queue-report action already allowed by the admin ACL.
+    var request = $.ajax({
+      url: "".concat(globalRootUrl).concat(idUrl, "/getCdrQueue"),
+      type: 'POST',
+      dataType: 'json',
+      data: {
+        reportNameID: ModuleExtendedCDRs.dailyQueueReportId,
+        'search[value]': searchText
+      }
+    });
+    ModuleExtendedCDRs.dailyQueueRequest = request;
+    request.done(function (response) {
+      if (ModuleExtendedCDRs.dailyQueueRequest === request) {
+        // The journal must open the same selection the shown numbers were built from.
+        ModuleExtendedCDRs.dailyQueueShown = {
+          searchText: searchText,
+          period: period
+        };
+        ModuleExtendedCDRs.renderDailyQueueResults(response);
+      }
+    }).fail(function () {
+      if (ModuleExtendedCDRs.dailyQueueRequest === request) {
+        ModuleExtendedCDRs.setDailyQueueState('error');
+      }
+    }).always(function () {
+      if (ModuleExtendedCDRs.dailyQueueRequest === request) {
+        ModuleExtendedCDRs.dailyQueueRequest = null;
+      }
+    });
+  },
+  renderDailyQueueResults: function renderDailyQueueResults(response) {
+    var metrics = ['received', 'accepted', 'transferred', 'lost'];
+    var validHours = function validHours(values) {
+      return Array.isArray(values) && values.length === 24 && values.every(function (value) {
+        return Number.isFinite(value) && value >= 0;
+      });
+    };
+    if (!response || response.error || !response.summary || !Number.isFinite(response.summary.received) || !validHours(response.hours) || !response.hourly || !metrics.every(function (metric) {
+      return validHours(response.hourly[metric]);
+    }) || typeof response.timeZone !== 'string') {
+      ModuleExtendedCDRs.setDailyQueueState('error');
+      return;
+    }
+    var summary = response.summary,
+      hourly = response.hourly,
+      timeZone = response.timeZone;
+    var max = Math.max.apply(Math, _toConsumableArray(metrics.map(function (metric) {
+      return Math.max.apply(Math, _toConsumableArray(hourly[metric]));
+    })));
+    if (summary.received === 0 && max === 0) {
+      ModuleExtendedCDRs.setDailyQueueState('no-data');
+      return;
+    }
+    var scale = max || 1;
+    $('#dailyQueueSummary td[data-metric]').each(function () {
+      var $cell = $(this);
+      var metric = $cell.attr('data-metric');
+      var value = summary[metric];
+      var isAverage = metric.indexOf('avg') === 0;
+      if (!Number.isFinite(value) || value === 0 && !isAverage) {
+        $cell.text(Number.isFinite(value) ? '0' : '—');
+        return;
+      }
+      var label = ModuleExtendedCDRs.dailyQueueLabel(metric);
+      var hint = globalTranslate.repModuleExtendedCDRs_DailyQueueResults_ShowCalls;
+      $cell.empty().append($('<button>', {
+        type: 'button',
+        class: 'daily-queue-drill',
+        title: hint,
+        'aria-label': "".concat(label, ": ").concat(value.toLocaleString(), ". ").concat(hint)
+      }).text(value.toLocaleString()).on('click', function () {
+        return ModuleExtendedCDRs.openDailyQueueCalls(metric);
+      }));
+    });
+    $('#dailyQueueTimeZone').text(timeZone);
+    $('#dailyQueueHourMax').text(scale.toLocaleString());
+    var $chart = $('#dailyQueueHourlyChart');
+    var $hourValue = $('#dailyQueueHourValue');
+    var $buckets = $('#dailyQueueHourBuckets').empty();
+    var $tableHead = $('#dailyQueueHourTableHead');
+    $tableHead.children().slice(1).remove();
+    var rows = metrics.map(function (metric) {
+      return $("#dailyQueueHourTable [data-series=\"".concat(metric, "\"]"));
+    });
+    rows.forEach(function ($row) {
+      return $row.children('td').remove();
+    });
+    var labels = rows.map(function ($row) {
+      return $row.children('th').text().trim();
+    });
+    var legendValues = metrics.map(function (metric) {
+      return $chart.find("[data-hour-value=\"".concat(metric, "\"]"));
+    });
+    metrics.slice(1).forEach(function (metric) {
+      var points = hourly[metric].map(function (value, hour) {
+        return "".concat(hour + 0.5, ",").concat(100 - 100 * value / scale);
+      });
+      $chart.find("[data-series=\"".concat(metric, "\"]")).attr('d', "M".concat(points.join('L')));
+    });
+    var buckets = [];
+    var hovered = null;
+    var updateHour = function updateHour() {
+      var focused = buckets.find(function (bucket) {
+        return bucket.element === document.activeElement;
+      });
+      var selected = hovered || focused;
+      $buckets.children('.active').removeClass('active');
+      if (selected) {
+        $(selected.element).addClass('active');
+      }
+      $hourValue.text(selected ? selected.label : '');
+      legendValues.forEach(function ($value, index) {
+        return $value.text(selected ? selected.values[index] : '');
+      });
+    };
+    hourly.received.forEach(function (count, hour) {
+      var label = "".concat(hour < 10 ? '0' : '').concat(hour, ":00");
+      var values = metrics.map(function (metric) {
+        return hourly[metric][hour].toLocaleString();
+      });
+      var hint = "".concat(label, " \u2014 ").concat(labels.map(function (name, index) {
+        return "".concat(name, ": ").concat(values[index]);
+      }).join('; '));
+      var $bucket = $('<button>', {
+        type: 'button',
+        class: 'daily-queue-bucket',
+        'aria-label': hint,
+        tabindex: hour === 0 ? 0 : -1
+      });
+      $bucket.append($('<span>', {
+        class: 'daily-queue-bar',
+        'aria-hidden': 'true'
+      }).css('height', "".concat(100 * count / scale, "%")));
+      var bucket = {
+        element: $bucket[0],
+        label: label,
+        values: values
+      };
+      buckets.push(bucket);
+      $bucket.on('mouseenter', function () {
+        hovered = bucket;
+        updateHour();
+      }).on('mouseleave', function () {
+        hovered = null;
+        updateHour();
+      }).on('focus', function () {
+        $buckets.children().attr('tabindex', -1);
+        $bucket.attr('tabindex', 0);
+        updateHour();
+      }).on('blur', function () {
+        return updateHour();
+      }).on('click', function () {
+        return bucket.element.focus();
+      }).on('keydown', function (event) {
+        var next = hour;
+        switch (event.key) {
+          case 'ArrowLeft':
+            next = Math.max(0, hour - 1);
+            break;
+          case 'ArrowRight':
+            next = Math.min(23, hour + 1);
+            break;
+          case 'Home':
+            next = 0;
+            break;
+          case 'End':
+            next = 23;
+            break;
+          default:
+            return;
+        }
+        event.preventDefault();
+        hovered = null;
+        buckets[next].element.focus();
+      });
+      $buckets.append($bucket);
+      $tableHead.append($('<th>', {
+        scope: 'col',
+        class: 'right aligned'
+      }).text(label));
+      // Zeros are shown as dashes so that busy hours stand out.
+      rows.forEach(function ($row, index) {
+        return $row.append($('<td>', {
+          class: 'right aligned'
+        }).text(hourly[metrics[index]][hour] === 0 ? '-' : values[index]));
+      });
+    });
+    updateHour();
+    ModuleExtendedCDRs.setDailyQueueState('results');
+  },
+  dailyQueueLabel: function dailyQueueLabel(metric) {
+    return globalTranslate["repModuleExtendedCDRs_DailyQueueResults_".concat(metric.charAt(0).toUpperCase()).concat(metric.slice(1))] || metric;
+  },
+  /** Detached audio elements keep playing, so stop them before their rows are removed. */stopDailyQueueAudio: function stopDailyQueueAudio() {
+    $('#dailyQueueCallsTable audio').each(function (index, audio) {
+      return audio.pause();
+    });
+  },
+  /**
+   * Opens the simplified call journal behind a summary number.
+   * @param {string} metric - The summary metric.
+   */
+  openDailyQueueCalls: function openDailyQueueCalls(metric) {
+    var _ModuleExtendedCDRs$d = ModuleExtendedCDRs.dailyQueueShown,
+      searchText = _ModuleExtendedCDRs$d.searchText,
+      period = _ModuleExtendedCDRs$d.period;
+    ModuleExtendedCDRs.dailyQueueCallsQuery = {
+      metric: metric,
+      searchText: searchText
+    };
+    $('#dailyQueueCallsTitle').text(ModuleExtendedCDRs.dailyQueueLabel(metric));
+    $('#dailyQueueCallsPeriod').text(period);
+    $('#dailyQueueCallsCount').text('');
+    $('#dailyQueueCallsExportError').hide();
+    $('#dailyQueueCallsModal').modal({
+      autofocus: false,
+      onHidden: ModuleExtendedCDRs.stopDailyQueueAudio
+    }).modal('show');
+    var $table = $('#dailyQueueCallsTable');
+    if ($.fn.DataTable.isDataTable($table)) {
+      $table.DataTable().clear().page(0).draw();
+      return;
+    }
+    $table.DataTable({
+      serverSide: true,
+      processing: true,
+      searching: false,
+      ordering: false,
+      info: false,
+      autoWidth: false,
+      pageLength: 10,
+      sDom: 'rtip',
+      columnDefs: [{
+        defaultContent: '-',
+        targets: '_all'
+      }],
+      language: SemanticLocalization.dataTableLocalisation,
+      ajax: function ajax(data, callback) {
+        var query = ModuleExtendedCDRs.dailyQueueCallsQuery;
+        var $error = $('#dailyQueueCallsError').hide();
+        $('#dailyQueueCallsCount').text('');
+        $.ajax({
+          url: "".concat(globalRootUrl).concat(idUrl, "/getCdrQueue"),
+          type: 'POST',
+          dataType: 'json',
+          data: {
+            reportNameID: ModuleExtendedCDRs.dailyQueueReportId,
+            metric: query.metric,
+            draw: data.draw,
+            start: data.start,
+            length: data.length,
+            'search[value]': query.searchText
+          }
+        }).done(function (json) {
+          if (ModuleExtendedCDRs.dailyQueueCallsQuery !== query) {
+            return;
+          }
+          if (!json || json.error || !Array.isArray(json.data)) {
+            $error.show();
+            callback({
+              draw: data.draw,
+              data: [],
+              recordsTotal: 0,
+              recordsFiltered: 0
+            });
+            return;
+          }
+          // The full journal may hold the same calls: keep row ids unique.
+          json.data.forEach(function (row) {
+            row.DT_RowId = "dq-".concat(row.DT_RowId);
+          });
+          // Only "received" counts queue entries, every other number counts calls.
+          var countText = query.metric === 'received' ? globalTranslate.repModuleExtendedCDRs_DailyQueueResults_CallsCount : globalTranslate.repModuleExtendedCDRs_DailyQueueResults_CallsOnlyCount;
+          $('#dailyQueueCallsCount').text(countText.replace('%entries%', json.entries.toLocaleString()).replace('%calls%', json.recordsTotal.toLocaleString()));
+          ModuleExtendedCDRs.dailyQueueCallsTotal = json.recordsTotal;
+          callback(json);
+        }).fail(function () {
+          if (ModuleExtendedCDRs.dailyQueueCallsQuery === query) {
+            $error.show();
+            callback({
+              draw: data.draw,
+              data: [],
+              recordsTotal: 0,
+              recordsFiltered: 0
+            });
+          }
+        });
+      },
+      createdRow: function createdRow(row, data) {
+        ModuleExtendedCDRs.tableInitDataCallDetails.data.createdRow(row, data);
+        // The link to the Asterisk log belongs to the full journal.
+        $('i[data-ids]', row).remove();
+        $('td', row).eq(7).text(ModuleExtendedCDRs.dailyQueueLabel(data.outcome));
+      },
+      preDrawCallback: ModuleExtendedCDRs.stopDailyQueueAudio,
+      drawCallback: function drawCallback() {
+        Extensions.updatePhonesRepresent('need-update');
+        $('#dailyQueueCallsModal').modal('refresh');
+      }
+    });
+    $table.on('click', 'tbody > tr[id^="dq-"]:not([data-row-id])', function (event) {
+      var tr = $(event.currentTarget);
+      var rowData = $table.DataTable().row(tr).data();
+      if (rowData) {
+        ModuleExtendedCDRs.toggleCallRecords(tr, rowData, 'dq-');
+      }
+    });
+  },
   getSearchText: function getSearchText() {
     var retStandardPeriod = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : false;
     var disableGlobalSearch = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : false;
-    var dateRangeSelector = '';
-    if (retStandardPeriod === true) {
+    var isDailyQueue = ModuleExtendedCDRs.isDailyQueueReport();
+    var currentDateRange = ModuleExtendedCDRs.$dateRangeSelector.val();
+    var dateRangeSelector = retStandardPeriod && !isDailyQueue ? '' : currentDateRange;
+    if (retStandardPeriod) {
       var periods = ModuleExtendedCDRs.getStandardPeriods();
       $.each(periods, function (index, value) {
-        if (ModuleExtendedCDRs.$dateRangeSelector.val() === "".concat(value[0].format('DD/MM/YYYY'), " - ").concat(value[1].format('DD/MM/YYYY'))) {
+        if (!isDailyQueue && index === 'cal_PreviousCalendarWeek') {
+          return;
+        }
+        if (currentDateRange === "".concat(value[0].format('DD/MM/YYYY'), " - ").concat(value[1].format('DD/MM/YYYY'))) {
           dateRangeSelector = index;
         }
       });
-    } else {
-      dateRangeSelector = ModuleExtendedCDRs.$dateRangeSelector.val();
+    }
+    if (isDailyQueue) {
+      return JSON.stringify({
+        dateRangeSelector: dateRangeSelector,
+        additionalFilter: ModuleExtendedCDRs.queueFilterValues($('#dailyQueueFilter').dropdown('get value')).join(' '),
+        excludeShortCalls: $('#excludeShortCalls').is(':checked')
+      });
     }
     var reportNameID = $('#currentReportNameID').val();
     var currentVariantId = $('#currentVariantId').val();
@@ -1231,6 +1707,7 @@ var ModuleExtendedCDRs = {
       'cal_Today': [moment(), moment()],
       'cal_Yesterday': [moment().subtract(1, 'days'), moment().subtract(1, 'days')],
       'cal_LastWeek': [moment().subtract(6, 'days'), moment()],
+      'cal_PreviousCalendarWeek': [moment().subtract(1, 'week').startOf('isoWeek'), moment().subtract(1, 'week').endOf('isoWeek')],
       'cal_Last30Days': [moment().subtract(29, 'days'), moment()],
       'cal_ThisMonth': [moment().startOf('month'), moment().endOf('month')],
       'cal_LastMonth': [moment().subtract(1, 'month').startOf('month'), moment().subtract(1, 'month').endOf('month')]
@@ -1254,11 +1731,13 @@ var ModuleExtendedCDRs = {
     if (currentVariantId !== '') {
       var parent = $("a[data-variant-id=\"".concat(currentVariantId, "\"][data-report-id=\"").concat(reportId, "\"]"));
       data.variantName = parent.find('div.title').text().trim();
-      data.sendingScheduledReport = parent.attr('data-sending-scheduled-report').trim();
-      data.dateMonth = parent.attr('data-date-month').trim();
-      data.day = parent.attr('data-day').trim();
-      data.time = parent.attr('data-time').trim();
-      data.email = parent.attr('data-email').trim();
+      if (reportId !== ModuleExtendedCDRs.dailyQueueReportId) {
+        data.sendingScheduledReport = parent.attr('data-sending-scheduled-report').trim();
+        data.dateMonth = parent.attr('data-date-month').trim();
+        data.day = parent.attr('data-day').trim();
+        data.time = parent.attr('data-time').trim();
+        data.email = parent.attr('data-email').trim();
+      }
     }
     $.ajax({
       url: "".concat(globalRootUrl).concat(idUrl, "/saveSearchSettings"),
@@ -1284,15 +1763,54 @@ var ModuleExtendedCDRs = {
       }
     });
   },
-  startCreateExcelPDF: function startCreateExcelPDF(type) {
+  getReportTitle: function getReportTitle() {
     var reportNameID = $('#currentReportNameID').val();
     var currentVariantId = $('#currentVariantId').val();
-    var title = '';
     if (currentVariantId === '') {
-      title = $("#".concat($('#currentReportNameID').val(), " div.content")).text().trim();
-    } else {
-      title = $("a[data-variant-id=\"".concat(currentVariantId, "\"][data-report-id=\"").concat(reportNameID, "\"] div.title")).text().trim();
+      return $("#".concat(reportNameID, " div.content")).text().trim();
     }
+    return $("a[data-variant-id=\"".concat(currentVariantId, "\"][data-report-id=\"").concat(reportNameID, "\"] div.title")).text().trim();
+  },
+  /**
+   * Exports the numbers on the screen, or all calls behind one of them.
+   * @param {jQuery} $button - The pressed button.
+   * @param {string} type - "pdf" or "xlsx".
+   * @param {string} metric - The summary metric; empty for the report itself.
+   */
+  exportDailyQueue: function exportDailyQueue($button, type) {
+    var metric = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : '';
+    var $error = metric === '' ? $('#dailyQueueExportError') : $('#dailyQueueCallsExportError');
+    var showError = function showError(key) {
+      return $error.text(globalTranslate["repModuleExtendedCDRs_DailyQueueResults_".concat(key)]).show();
+    };
+    $error.hide();
+    if ($button.hasClass('loading') || $button.hasClass('disabled')) {
+      return;
+    }
+    if (metric !== '' && type === 'pdf' && ModuleExtendedCDRs.dailyQueueCallsTotal > ModuleExtendedCDRs.dailyQueuePdfMaxCalls) {
+      showError('ExportPdfLimit');
+      return;
+    }
+    var params = {
+      reportNameID: ModuleExtendedCDRs.dailyQueueReportId,
+      type: type,
+      search: ModuleExtendedCDRs.dailyQueueShown.searchText,
+      title: ModuleExtendedCDRs.getReportTitle()
+    };
+    if (metric !== '') {
+      params.metric = metric;
+    }
+    $button.addClass('loading');
+    ModuleExtendedCDRs.authenticatedDownload("".concat(window.location.origin, "/pbxcore/api/modules/").concat(className, "/exportHistory?").concat($.param(params)), "queue-results.".concat(type)).then(function (success) {
+      $button.removeClass('loading');
+      if (!success) {
+        showError('ExportError');
+      }
+    });
+  },
+  startCreateExcelPDF: function startCreateExcelPDF(type) {
+    var reportNameID = $('#currentReportNameID').val();
+    var title = ModuleExtendedCDRs.getReportTitle();
     var encodedSearch = encodeURIComponent(ModuleExtendedCDRs.getSearchText());
     var url = "".concat(window.location.origin, "/pbxcore/api/modules/").concat(className, "/exportHistory?reportNameID=").concat(reportNameID, "&type=").concat(type, "&search=").concat(encodedSearch, "&title=") + encodeURIComponent(title);
     ModuleExtendedCDRs.authenticatedDownload(url, "report.".concat(type));
@@ -1303,7 +1821,7 @@ var ModuleExtendedCDRs = {
    *
    * @param {string} url
    * @param {string} fallbackFilename
-   * @returns {Promise<void>}
+   * @returns {Promise<boolean>} Whether the file was received.
    */
   authenticatedDownload: function authenticatedDownload(url) {
     var fallbackFilename = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : 'download';
@@ -1340,9 +1858,9 @@ var ModuleExtendedCDRs = {
           filename: filename
         };
       });
-    }).then(function (_ref) {
-      var blob = _ref.blob,
-        filename = _ref.filename;
+    }).then(function (_ref4) {
+      var blob = _ref4.blob,
+        filename = _ref4.filename;
       var blobUrl = URL.createObjectURL(blob);
       var link = document.createElement('a');
       link.href = blobUrl;
@@ -1351,8 +1869,10 @@ var ModuleExtendedCDRs = {
       link.click();
       link.remove();
       URL.revokeObjectURL(blobUrl);
+      return true;
     }).catch(function (error) {
       console.error('Authenticated download failed', error);
+      return false;
     });
   },
   archiveRequest: null,

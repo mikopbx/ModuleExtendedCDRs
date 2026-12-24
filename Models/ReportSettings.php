@@ -20,6 +20,7 @@ class ReportSettings extends ModulesModelsBase
     public const REPORT_MAIN = 'CallDetails';
     public const REPORT_OUTGOING_EMPLOYEE_CALLS = 'OutgoingEmployeeCalls';
     public const REPORT_QUEUES = 'CdrQueue';
+    public const REPORT_DAILY_QUEUE_RESULTS = 'DailyQueueResults';
 
     /**
      * @Primary
