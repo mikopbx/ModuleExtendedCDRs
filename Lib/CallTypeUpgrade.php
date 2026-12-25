@@ -93,7 +93,8 @@ final class CallTypeUpgrade
 
     /**
      * An outgoing call reveals an employee of an external PBX: calls from this number stored earlier
-     * as incoming become internal. Works inside the caller's transaction.
+     * as incoming become internal, and missed calls they closed are examined again. Works inside the
+     * caller's transaction, after the states of the current batch are stored.
      *
      * @param array $leg First leg of the outgoing call.
      * @return string[] Days (YYYY-MM-DD) of the corrected calls.
@@ -104,17 +105,80 @@ final class CallTypeUpgrade
             WHERE srcIndex = ? AND src_num = ? AND from_account = ? AND +typeCall IN (2, 3) AND linkedid <> ''
               AND id = (SELECT id FROM cdr_general AS f WHERE f.linkedid = c.linkedid ORDER BY f.start, f.id LIMIT 1)");
         $rows->execute([(string)($leg['srcIndex'] ?? ''), (string)$leg['src_num'], (string)$leg['from_account']]);
-        $linkedIds = $days = [];
+        $linkedIds = $days = $times = [];
         foreach ($rows->fetchAll(PDO::FETCH_ASSOC) as $row) {
             if (CallDirection::detect($row) === CallDirection::INCOMING) {
                 $linkedIds[] = $row['linkedid'];
                 $days[substr((string)$row['start'], 0, 10)] = true;
+                $times[] = (int)strtotime((string)$row['start']);
             }
+        }
+        if ($linkedIds === []) {
+            return [];
         }
         foreach (array_chunk($linkedIds, self::BATCH) as $batch) {
             self::apply($db, CallDirection::INNER, $batch);
         }
-        return array_keys($days);
+        return array_keys($days + self::repairRecalls($db, (string)$leg['srcIndex'], min($times), max($times)));
+    }
+
+    /**
+     * Calls of an employee taken for a client marked missed calls of his number as "client called back".
+     * Replays the hours around such missed calls.
+     *
+     * @return array<string,true> Days of the changed missed calls.
+     */
+    private static function repairRecalls(PDO $db, string $phone, int $from, int $to): array
+    {
+        if ($phone === '') {
+            return [];
+        }
+        $rows = $db->prepare('SELECT start, srcIndex, dstIndex FROM cdr_general
+            WHERE (srcIndex = ? OR dstIndex = ?) AND +typeCall = 3 AND stateCall = 5 AND +start >= ? AND +start <= ? ORDER BY start');
+        $rows->execute([$phone, $phone, self::time($from - self::RECALL_WINDOW), self::time($to + 1)]);
+        $windows = [];
+        foreach ($rows->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $time = (int)strtotime((string)$row['start']);
+            $last = count($windows) - 1;
+            if ($last < 0 || $time - $windows[$last]['to'] > 2 * self::RECALL_WINDOW) {
+                $windows[++$last] = ['from' => $time, 'to' => $time, 'phones' => []];
+            }
+            $windows[$last]['to'] = $time;
+            $windows[$last]['phones'] += [(string)$row['srcIndex'] => true, (string)$row['dstIndex'] => true];
+        }
+        $days = [];
+        $rows = $db->prepare('SELECT id, linkedid, start, typeCall, stateCall, srcIndex, dstIndex FROM cdr_general
+            WHERE start >= ? AND start <= ? ORDER BY start, id');
+        foreach ($windows as $window) {
+            unset($window['phones']['']);
+            // The mark of a missed call depends only on calls of the next hour.
+            $rows->execute([self::time($window['from'] - self::RECALL_WINDOW), self::time($window['to'] + 2 * self::RECALL_WINDOW)]);
+            $open = $states = $stored = $times = $related = $updates = [];
+            while ($row = $rows->fetch(PDO::FETCH_ASSOC)) {
+                if (isset($window['phones'][$row['srcIndex']]) || isset($window['phones'][$row['dstIndex']])) {
+                    $related[(string)$row['linkedid']] = true;
+                }
+                self::replay($row, (int)strtotime((string)$row['start']), null, $open, $states, $stored, $times);
+            }
+            $rows->closeCursor();
+            foreach ($states as $id => $state) {
+                if (isset($related[$id]) && $stored[$id] !== $state && $times[$id] <= $window['to'] + self::RECALL_WINDOW) {
+                    $updates[$state][] = (string)$id;
+                    $days[date('Y-m-d', $times[$id])] = true;
+                }
+            }
+            foreach ($updates as $state => $linkedIds) {
+                foreach (array_chunk($linkedIds, self::BATCH) as $batch) {
+                    self::setMissedState($db, (string)$state, $batch);
+                }
+            }
+        }
+        return $days;
+    }
+
+    private static function time(int $timestamp): string
+    {
+        return date('Y-m-d H:i:s', $timestamp);
     }
 
     /**
@@ -252,7 +316,8 @@ final class CallTypeUpgrade
         }
     }
 
-    private static function replay(array $row, int $time, array $phones, array &$open, array &$states, array &$stored, array &$times): void
+    /** @param array|null $phones Phones whose missed calls are replayed; null means all. */
+    private static function replay(array $row, int $time, ?array $phones, array &$open, array &$states, array &$stored, array &$times): void
     {
         $id = (string)$row['linkedid'];
         // Integer columns come as integers since PHP 8.1.
@@ -261,7 +326,7 @@ final class CallTypeUpgrade
             return;
         }
         if ($type === '3') {
-            if (in_array($state, ['3', '5', '6'], true) && (isset($phones[$row['srcIndex']]) || isset($phones[$row['dstIndex']]))) {
+            if (in_array($state, ['3', '5', '6'], true) && ($phones === null || isset($phones[$row['srcIndex']]) || isset($phones[$row['dstIndex']]))) {
                 $states[$id] = $states[$id] ?? '3';
                 // Legs that disagree are always written.
                 $stored[$id] = ($stored[$id] ?? $state) === $state ? $state : '';

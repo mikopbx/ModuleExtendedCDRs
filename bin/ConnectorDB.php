@@ -782,11 +782,12 @@ class ConnectorDB extends WorkerBase
             // Calls of already cached days may arrive late (back-fill, sync lag): drop those
             // days from the statistics cache in the same transaction as the data.
             DailyStatsCache::invalidate($this->di->getShared(CdrDbProvider::SERVICE_NAME), DailyStatsCache::datesOf($rowsToSave));
-            $this->correctStoredCalls($newEmployees, array_values($retypedLinkedIds));
             $CallHistorySaveTime = microtime(true) - $start;
 
             $start = microtime(true);
             $this->updateRecallTransferStates($rowsToSave);
+            // После отметок о перезвоне: пересчёт учитывает и звонки этой пачки.
+            $this->correctStoredCalls($newEmployees, array_values($retypedLinkedIds));
             $recallTransferTime = microtime(true) - $start;
 
             $committedQuarantine = $this->persistOversizedLinkedIds($newOversizedLinkedIds, $cdrData);

@@ -139,4 +139,23 @@ expectDirection(['01', '21'], $states(), 'Ранний звонок коллег
 expectDirection(['client'], $db->query('SELECT linkedid FROM cdr_queue')->fetchAll(PDO::FETCH_COLUMN), 'Очередь раннего звонка');
 expectDirection(false, CallTypeUpgrade::isCallFromEmployee($db, ['src_num' => ''] + $in), 'Пустой номер');
 
+// Сотрудник распознан после завершённого пересчёта: его звонок коллеге закрыл пропущенные от клиента.
+$reveal = static fn (): array => CallTypeUpgrade::correctCallsOfEmployee($db, $out + ['srcIndex' => substr($employee, -9)]);
+$fresh();
+CallTypeUpgrade::run($db);
+$add('lost', '10:00:00', $in, '3', '5', 0);           // Закрыт только звонком коллеге.
+$add('early', '10:10:00', $inner, '2', '1', 20);
+$add('lost2', '12:00:00', $in, '3', '5', 0);          // Закрыт коллегой, но позже перезвонил сотрудник.
+$add('early2', '12:10:00', $inner, '2', '1', 20);
+$add('real2', '12:40:00', $out, '1', '1', 20);
+$add('older3', '15:00:00', $in, '3', '6', 0);         // Перезвон достался старому пропущенному вместо нового.
+$add('lost3', '15:20:00', $in, '3', '5', 0);
+$add('early3', '15:25:00', $inner, '2', '1', 20);
+$add('real3', '15:40:00', $out, '1', '1', 20);
+$add('ok4', '18:00:00', $in, '3', '5', 0);            // Клиент действительно перезвонил.
+$add('again4', '18:05:00', $in, '2', '1', 20);
+$reveal();
+expectDirection(['33', '01', '36', '01', '11', '33', '36', '01', '11', '35', '21'], $states(), 'Отметки о перезвоне после распознавания');
+expectDirection([], $reveal(), 'Повторно исправлять нечего');
+
 echo "CallDirectionTest: OK\n";
