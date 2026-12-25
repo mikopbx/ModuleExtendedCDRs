@@ -81,26 +81,31 @@ final class DailyQueueResults
                 + array_fill_keys(self::DURATIONS, null),
             'hours' => array_fill(0, 24, 0),
             'hourly' => array_fill_keys(self::HOURLY_METRICS, array_fill(0, 24, 0)),
+            // Суммы по дням недели (0 — понедельник) и число таких дней в периоде.
+            'weekdays' => ['days' => array_fill(0, 7, 0)] + array_fill_keys(self::HOURLY_METRICS, array_fill(0, 7, 0)),
             'timeZone' => $zone->getName(),
         ];
     }
 
-    public function calculate(PDO $db, string $from, string $to, array $queues, bool $excludeShort, AclScope $acl, DateTimeZone $zone): array
+    public function calculate(PDO $db, string $from, string $to, array $queues, bool $excludeShort, AclScope $acl, DateTimeZone $zone, ?DateTimeImmutable $now = null): array
     {
         $result = self::emptyResult($zone);
+        $result['weekdays']['days'] = self::weekdayCounts($from, $to, $now ?? new DateTimeImmutable('now', $zone), $zone);
         $durations = array_fill_keys(self::DURATIONS, ['sum' => 0, 'count' => 0]);
         foreach (self::countedCalls($db, $from, $to, $queues, $excludeShort, $acl, $zone) as $call) {
             // Исход и ответ — свойства звонка, «Поступило» — число входов.
-            $hour = $call['facts'][0]['hour'];
+            ['hour' => $hour, 'weekday' => $weekday] = $call['facts'][0];
             foreach (array_merge(['uniqueCalls', $call['outcome']], $call['accepted'] ? ['accepted'] : []) as $metric) {
                 ++$result['summary'][$metric];
                 if (isset($result['hourly'][$metric])) {
                     ++$result['hourly'][$metric][$hour];
+                    ++$result['weekdays'][$metric][$weekday];
                 }
             }
             foreach ($call['facts'] as $fact) {
                 ++$result['summary']['received'];
                 ++$result['hourly']['received'][$fact['hour']];
+                ++$result['weekdays']['received'][$fact['weekday']];
             }
             foreach (self::DURATIONS as $metric) {
                 foreach (self::samples($call, $metric) as $seconds) {
@@ -116,6 +121,38 @@ final class DailyQueueResults
         }
         $result['hours'] = $result['hourly']['received'];
         return $result;
+    }
+
+    /**
+     * Сколько раз каждый день недели встречается в периоде. Ещё не наступившие дни не считаются:
+     * иначе среднее за текущий месяц было бы занижено.
+     *
+     * @return int[] С понедельника по воскресенье.
+     */
+    private static function weekdayCounts(string $from, string $to, DateTimeImmutable $now, DateTimeZone $zone): array
+    {
+        $counts = array_fill(0, 7, 0);
+        $end = min($to, $now->setTimezone($zone)->modify('+1 day')->format('Y-m-d 00:00:00'));
+        for ($day = new DateTimeImmutable($from, $zone); $day->format('Y-m-d H:i:s') < $end; $day = $day->modify('+1 day')) {
+            ++$counts[(int)$day->format('N') - 1];
+        }
+        return $counts;
+    }
+
+    /**
+     * Среднее число звонков за один день недели; null, если такого дня в периоде нет.
+     *
+     * @return array<string,array<int,float|null>>
+     */
+    public static function weekdayAverages(array $weekdays): array
+    {
+        $averages = [];
+        foreach (self::HOURLY_METRICS as $metric) {
+            foreach ($weekdays['days'] as $day => $count) {
+                $averages[$metric][$day] = $count > 0 ? round($weekdays[$metric][$day] / $count, 1) : null;
+            }
+        }
+        return $averages;
     }
 
     /**
@@ -199,7 +236,7 @@ final class DailyQueueResults
             if ($fact['start'] >= $from && $fact['start'] < $to
                 && (!$queues || in_array($fact['queue'], $queues, true))
                 && preg_match(self::CDR_TIMESTAMP, $fact['start'], $parts)) {
-                $facts[] = $fact + ['hour' => (int)$parts[2]];
+                $facts[] = $fact + ['hour' => (int)$parts[2], 'weekday' => (int)gmdate('N', strtotime(substr($parts[1], 0, 10) . ' 12:00:00 UTC')) - 1];
                 $last = $i;
             }
         }
@@ -260,8 +297,7 @@ final class DailyQueueResults
     /** Все обращения звонка: входы в очереди либо один прямой входящий. */
     private static function routeFacts(array $route, DateTimeZone $zone): array
     {
-        $first = $route[0];
-        if (!in_array((string)$first['typeCall'], ['2', '3'], true) || self::isOriginatedByPbx($first)) {
+        if (!self::isIncoming($route[0])) {
             return [];
         }
         $visits = [];
@@ -282,13 +318,17 @@ final class DailyQueueResults
     }
 
     /**
-     * Автообзвон и обратный звонок начинаются с Local-канала без линии и DID. HistoryParser
-     * может пометить их входящими, но клиент на АТС не звонил.
+     * Клиент позвонил снаружи: звонок пришёл с DID или с линии этой АТС.
+     *
+     * Одного typeCall мало. HistoryParser помечает входящими и автообзвон с обратными звонками
+     * (Local-канал), и исходящие с мобильных АТС операторов: их номеров нет среди внутренних.
      */
-    private static function isOriginatedByPbx(array $first): bool
+    private static function isIncoming(array $first): bool
     {
-        return stripos((string)$first['src_chan'], 'Local/') === 0
-            && (string)$first['did'] === '' && (string)$first['from_account'] === '';
+        return in_array((string)$first['typeCall'], ['2', '3'], true)
+            && ((string)$first['did'] !== ''
+                || preg_match('/^(SIP|IAX)-/i', (string)$first['from_account']) === 1
+                || preg_match('~^(PJSIP|SIP|IAX2)/(SIP|IAX)-~i', (string)$first['src_chan']) === 1);
     }
 
     private static function queueFact(array $route, int $i, string $queue, DateTimeZone $zone): array
@@ -413,7 +453,7 @@ final class DailyQueueResults
             $offset = $answer <= $queue['answer']
                 ? self::duration($answer, (string)$queue['answer'], $zone)
                 : self::duration((string)$queue['answer'], $answer, $zone);
-            if ($offset === null || $offset > 1.0 || self::duration((string)$leg['start'], $answer, $zone) === null) {
+            if ($offset === null || $offset > 1.0) {
                 continue;
             }
             if (self::duration($answer, (string)$leg['endtime'], $zone) !== null) {
@@ -434,7 +474,8 @@ final class DailyQueueResults
         foreach ($route as $i => $leg) {
             $end = max($end, (string)$leg['endtime']);
             // Время ответа приложения (IVR, MOH и т. п.) не является ответом сотрудника.
-            if ((string)$leg['is_app'] !== '1' && self::duration((string)$leg['start'], (string)$leg['answer'], $zone) !== null
+            // Core может записать ответ на доли секунды раньше начала плеча: это всё равно ответ.
+            if ((string)$leg['is_app'] !== '1' && (string)$leg['answer'] !== ''
                 && ($answerIndex === null || $leg['answer'] < $route[$answerIndex]['answer'])) {
                 $answerIndex = $i;
             }

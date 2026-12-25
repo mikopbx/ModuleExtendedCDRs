@@ -66,6 +66,8 @@ const ModuleExtendedCDRs = {
 	// Must match DailyQueueExport::PDF_MAX_CALLS.
 	dailyQueuePdfMaxCalls: 5000,
 	dailyQueueCallsTotal: 0,
+	dailyQueueSeries: ['received', 'accepted', 'transferred', 'lost'],
+	dailyQueueChartMode: 'hours',
 	dailyQueueRequest: null,
 	legacyDateRange: '',
 
@@ -694,6 +696,10 @@ const ModuleExtendedCDRs = {
 			} else {
 				ModuleExtendedCDRs.startCreateExcelPDF('pdf');
 			}
+		});
+		$('.daily-queue-mode').on('click', function () {
+			ModuleExtendedCDRs.dailyQueueChartMode = $(this).attr('data-chart-mode');
+			ModuleExtendedCDRs.renderDailyQueueChart();
 		});
 		$('#dailyQueueCallsModal [data-export]').on('click', function () {
 			ModuleExtendedCDRs.exportDailyQueue($(this), $(this).attr('data-export'), ModuleExtendedCDRs.dailyQueueCallsQuery.metric);
@@ -1490,12 +1496,12 @@ const ModuleExtendedCDRs = {
 	},
 
 	renderDailyQueueResults(response) {
-		const metrics = ['received', 'accepted', 'transferred', 'lost'];
-		const validHours = values => Array.isArray(values) && values.length === 24
+		const metrics = ModuleExtendedCDRs.dailyQueueSeries;
+		const valid = (values, length) => Array.isArray(values) && values.length === length
 			&& values.every(value => Number.isFinite(value) && value >= 0);
 		if (!response || response.error || !response.summary || !Number.isFinite(response.summary.received)
-			|| !validHours(response.hours) || !response.hourly
-			|| !metrics.every(metric => validHours(response.hourly[metric]))
+			|| !response.hourly || !response.weekdays || !valid(response.weekdays.days, 7)
+			|| !metrics.every(metric => valid(response.hourly[metric], 24) && valid(response.weekdays[metric], 7))
 			|| typeof response.timeZone !== 'string') {
 			ModuleExtendedCDRs.setDailyQueueState('error');
 			return;
@@ -1507,7 +1513,6 @@ const ModuleExtendedCDRs = {
 			ModuleExtendedCDRs.setDailyQueueState('no-data');
 			return;
 		}
-		const scale = max || 1;
 		$('#dailyQueueSummary td[data-metric]').each(function() {
 			const $cell = $(this);
 			const metric = $cell.attr('data-metric');
@@ -1524,9 +1529,70 @@ const ModuleExtendedCDRs = {
 			}).text(value.toLocaleString()).on('click', () => ModuleExtendedCDRs.openDailyQueueCalls(metric)));
 		});
 		$('#dailyQueueTimeZone').text(timeZone);
-		$('#dailyQueueHourMax').text(scale.toLocaleString());
+		ModuleExtendedCDRs.dailyQueueResponse = response;
+		ModuleExtendedCDRs.renderDailyQueueChart();
+		ModuleExtendedCDRs.setDailyQueueState('results');
+	},
 
-		const $chart = $('#dailyQueueHourlyChart');
+	/**
+	 * Values of the chart and its table for the chosen distribution.
+	 * @param {string} mode - "hours" or "weekdays".
+	 * @returns {Object} Slots with a label and four values; null marks a weekday that is not in the period.
+	 */
+	getDailyQueueSlots(mode) {
+		const {hourly, weekdays} = ModuleExtendedCDRs.dailyQueueResponse;
+		const metrics = ModuleExtendedCDRs.dailyQueueSeries;
+		if (mode === 'hours') {
+			return hourly.received.map((count, hour) => {
+				const label = `${hour < 10 ? '0' : ''}${hour}:00`;
+				const values = metrics.map(metric => hourly[metric][hour]);
+				return {label, title: label, axis: hour % 6 === 0 || hour === 23 ? label : '', values, texts: values.map(value => value.toLocaleString())};
+			});
+		}
+		const names = ModuleExtendedCDRs.dailyQueueLabel('weekdays').split(',');
+		const shortNames = ModuleExtendedCDRs.dailyQueueLabel('weekdaysShort').split(',');
+		return weekdays.days.map((days, day) => {
+			const values = metrics.map(metric => (days > 0 ? Math.round(10 * weekdays[metric][day] / days) / 10 : null));
+			return {
+				label: names[day],
+				axis: shortNames[day],
+				title: days > 0
+					? ModuleExtendedCDRs.dailyQueueLabel('weekdayDays').replace('%day%', names[day]).replace('%days%', days)
+					: ModuleExtendedCDRs.dailyQueueLabel('weekdayMissing').replace('%day%', names[day]),
+				values,
+				texts: values.map((value, index) => {
+					if (value === null) {
+						return '-';
+					}
+					return days === 1 ? value.toLocaleString() : ModuleExtendedCDRs.dailyQueueLabel('weekdayTotal')
+						.replace('%average%', value.toLocaleString()).replace('%total%', weekdays[metrics[index]][day].toLocaleString());
+				}),
+			};
+		});
+	},
+
+	/** Draws the chart and the table under it for the distribution chosen in the heading. */
+	renderDailyQueueChart() {
+		const metrics = ModuleExtendedCDRs.dailyQueueSeries;
+		const {weekdays} = ModuleExtendedCDRs.dailyQueueResponse;
+		// A single day has nothing to compare; the choice is kept for longer periods.
+		const severalDays = weekdays.days.reduce((sum, days) => sum + days, 0) > 1;
+		const mode = severalDays ? ModuleExtendedCDRs.dailyQueueChartMode : 'hours';
+		const slots = ModuleExtendedCDRs.getDailyQueueSlots(mode);
+		const scale = Math.max(...slots.map(slot => Math.max(...slot.values))) || 1;
+
+		$('#dailyQueueChartHeading').toggleClass('daily-queue-single-mode', !severalDays);
+		$('.daily-queue-mode').each(function() {
+			$(this).attr('aria-pressed', String($(this).attr('data-chart-mode') === mode));
+		}).filter('[data-chart-mode="weekdays"]').toggle(severalDays);
+		$('#dailyQueueHourTableLabel').text(ModuleExtendedCDRs.dailyQueueLabel(mode === 'hours' ? 'hourlyTable' : 'weekdayTable'));
+		$('#dailyQueueHourTableColumn').text(ModuleExtendedCDRs.dailyQueueLabel(mode === 'hours' ? 'hour' : 'weekdayColumn'));
+		$('#dailyQueueHourMax').text(scale.toLocaleString());
+		$('#dailyQueueAxis').empty().append(slots.map((slot, index) => $('<span>')
+			.css('left', `${100 * (index + 0.5) / slots.length}%`).text(slot.axis)));
+
+		const $chart = $('#dailyQueueHourlyChart').attr('aria-label', ModuleExtendedCDRs.dailyQueueLabel(mode === 'hours' ? 'hourly' : 'weekday'));
+		$chart.find('.daily-queue-lines')[0].setAttribute('viewBox', `0 0 ${slots.length} 100`);
 		const $hourValue = $('#dailyQueueHourValue');
 		const $buckets = $('#dailyQueueHourBuckets').empty();
 		const $tableHead = $('#dailyQueueHourTableHead');
@@ -1535,9 +1601,17 @@ const ModuleExtendedCDRs = {
 		rows.forEach($row => $row.children('td').remove());
 		const labels = rows.map($row => $row.children('th').text().trim());
 		const legendValues = metrics.map(metric => $chart.find(`[data-hour-value="${metric}"]`));
-		metrics.slice(1).forEach(metric => {
-			const points = hourly[metric].map((value, hour) => `${hour + 0.5},${100 - 100 * value / scale}`);
-			$chart.find(`[data-series="${metric}"]`).attr('d', `M${points.join('L')}`);
+		metrics.slice(1).forEach((metric, index) => {
+			// The line breaks at a missing day; "h0" makes a lone point visible.
+			let path = '';
+			slots.forEach((slot, position) => {
+				const value = slot.values[index + 1];
+				if (value !== null) {
+					const continues = position > 0 && slots[position - 1].values[index + 1] !== null;
+					path += `${continues ? 'L' : 'M'}${position + 0.5},${100 - 100 * value / scale}${continues ? '' : 'h0'}`;
+				}
+			});
+			$chart.find(`[data-series="${metric}"]`).attr('d', path);
 		});
 
 		const buckets = [];
@@ -1549,16 +1623,14 @@ const ModuleExtendedCDRs = {
 			if (selected) {
 				$(selected.element).addClass('active');
 			}
-			$hourValue.text(selected ? selected.label : '');
-			legendValues.forEach(($value, index) => $value.text(selected ? selected.values[index] : ''));
+			$hourValue.text(selected ? selected.title : '');
+			legendValues.forEach(($value, index) => $value.text(selected ? selected.texts[index] : ''));
 		};
-		hourly.received.forEach((count, hour) => {
-			const label = `${hour < 10 ? '0' : ''}${hour}:00`;
-			const values = metrics.map(metric => hourly[metric][hour].toLocaleString());
-			const hint = `${label} — ${labels.map((name, index) => `${name}: ${values[index]}`).join('; ')}`;
-			const $bucket = $('<button>', {type: 'button', class: 'daily-queue-bucket', 'aria-label': hint, tabindex: hour === 0 ? 0 : -1});
-			$bucket.append($('<span>', {class: 'daily-queue-bar', 'aria-hidden': 'true'}).css('height', `${100 * count / scale}%`));
-			const bucket = {element: $bucket[0], label, values};
+		slots.forEach(({label, title, values, texts}, position) => {
+			const hint = `${title} — ${labels.map((name, index) => `${name}: ${texts[index]}`).join('; ')}`;
+			const $bucket = $('<button>', {type: 'button', class: 'daily-queue-bucket', 'aria-label': hint, tabindex: position === 0 ? 0 : -1});
+			$bucket.append($('<span>', {class: 'daily-queue-bar', 'aria-hidden': 'true'}).css('height', `${100 * (values[0] || 0) / scale}%`));
+			const bucket = {element: $bucket[0], title, texts};
 			buckets.push(bucket);
 			$bucket.on('mouseenter', () => { hovered = bucket; updateHour(); })
 				.on('mouseleave', () => { hovered = null; updateHour(); })
@@ -1570,12 +1642,12 @@ const ModuleExtendedCDRs = {
 				.on('blur', () => updateHour())
 				.on('click', () => bucket.element.focus())
 				.on('keydown', event => {
-					let next = hour;
+					let next = position;
 					switch (event.key) {
-						case 'ArrowLeft': next = Math.max(0, hour - 1); break;
-						case 'ArrowRight': next = Math.min(23, hour + 1); break;
+						case 'ArrowLeft': next = Math.max(0, position - 1); break;
+						case 'ArrowRight': next = Math.min(slots.length - 1, position + 1); break;
 						case 'Home': next = 0; break;
-						case 'End': next = 23; break;
+						case 'End': next = slots.length - 1; break;
 						default: return;
 					}
 					event.preventDefault();
@@ -1584,12 +1656,11 @@ const ModuleExtendedCDRs = {
 				});
 			$buckets.append($bucket);
 			$tableHead.append($('<th>', {scope: 'col', class: 'right aligned'}).text(label));
-			// Zeros are shown as dashes so that busy hours stand out.
+			// Zeros are shown as dashes so that busy hours and days stand out.
 			rows.forEach(($row, index) => $row.append($('<td>', {class: 'right aligned'})
-				.text(hourly[metrics[index]][hour] === 0 ? '-' : values[index])));
+				.text(values[index] ? values[index].toLocaleString() : '-')));
 		});
 		updateHour();
-		ModuleExtendedCDRs.setDailyQueueState('results');
 	},
 
 	dailyQueueLabel(metric) {

@@ -39,7 +39,7 @@ $db->exec("CREATE TABLE cdr_general (
     id INTEGER PRIMARY KEY, linkedid TEXT NOT NULL, start TEXT NOT NULL, endtime TEXT, answer TEXT,
     dst_chan TEXT, is_app TEXT, typeCall TEXT, dialstatus TEXT, disposition TEXT,
     transfer TEXT, a_transfer TEXT, src_num TEXT, dst_num TEXT, src_chan TEXT DEFAULT '', src_call_id TEXT DEFAULT '',
-    did TEXT DEFAULT '', from_account TEXT DEFAULT ''
+    did TEXT DEFAULT '', from_account TEXT DEFAULT 'SIP-TRUNK-1'
 );
 CREATE INDEX by_type_start ON cdr_general(typeCall,start);
 CREATE INDEX by_linkedid ON cdr_general(linkedid);");
@@ -160,11 +160,22 @@ expectDaily(3, $report(['607'], true)['summary']['received'], 'Сброс мен
 $before = $report(['-'])['summary']['received'];
 $leg('autodial', $day.'18:00:00', $day.'18:00:04', '', '', 'NOANSWER', '101', '3');
 $leg('autodialAnswered', $day.'18:00:00', $day.'18:00:04', 'PJSIP/300-1', $day.'18:00:02');
-$db->exec("UPDATE cdr_general SET src_chan='Local/0000111222@beep-0001;1' WHERE linkedid LIKE 'autodial%'");
+$db->exec("UPDATE cdr_general SET src_chan='Local/0000111222@beep-0001;1', from_account='' WHERE linkedid LIKE 'autodial%'");
 expectDaily($before, $report(['-'])['summary']['received'], 'Автообзвон не считается входящим');
+$leg('earlyAnswer', $day.'18:05:00.900', $day.'18:05:30.500', 'PJSIP/101-9', $day.'18:05:00.500');
+expectDaily('completed', $service->calls($db, 'uniqueCalls', $day.'18:05:00', $day.'18:06:00', ['-'], false, AclScope::none(), $zone)['calls'][0]['outcome'], 'Ответ чуть раньше начала плеча — не потеря');
+$before++;
 $leg('didLocal', $day.'18:10:00', $day.'18:10:09', '', '', 'NOANSWER', '101', '3');
-$db->exec("UPDATE cdr_general SET src_chan='Local/74950000000@internal-0001;1', did='74950000000' WHERE linkedid='didLocal'");
+$db->exec("UPDATE cdr_general SET src_chan='Local/74950000000@internal-0001;1', did='74950000000', from_account='' WHERE linkedid='didLocal'");
 expectDaily($before + 1, $report(['-'])['summary']['received'], 'Входящий с DID учитывается');
+// Журнал мобильной АТС оператора: исходящий сотрудника помечен входящим, но DID у него нет.
+$leg('mobileOut', $day.'18:20:00', $day.'18:21:00', 'PJSIP/mts-2', $day.'18:20:05');
+$leg('mobileIn', $day.'18:30:00', $day.'18:31:00', 'PJSIP/mts-3', $day.'18:30:05');
+$leg('trunkNoDid', $day.'18:40:00', $day.'18:41:00', 'PJSIP/101-9', $day.'18:40:05');
+$db->exec("UPDATE cdr_general SET src_chan='PJSIP/mts-1', from_account='fs-mts' WHERE linkedid LIKE 'mobile%'");
+$db->exec("UPDATE cdr_general SET did='74950000001' WHERE linkedid='mobileIn'");
+$db->exec("UPDATE cdr_general SET src_chan='PJSIP/SIP-TRUNK-1-0001', from_account='' WHERE linkedid='trunkNoDid'");
+expectDaily($before + 3, $report(['-'])['summary']['received'], 'Входящий мобильной АТС и линии без DID — да, исходящий — нет');
 
 // Статус выхода из очереди не отменяет ответ оператора.
 $leg('answeredTimeout', $day.'19:00:00', $day.'19:00:30', 'Queue:608', $day.'19:00:05', 'TIMEOUT');
@@ -207,6 +218,24 @@ expectDaily([3, 3, 1, 0, 2, 1], $pick($report(['621'])['summary']), 'Втора�
 expectDaily(23.0, $report(['620', '621'])['summary']['avgAbandonWait'], 'Ожидание потерянного — по всем очередям');
 expectDaily(3, $report(['620', '621'], true)['summary']['uniqueCalls'], 'Клиент ждал 23 секунды: звонок не короткий');
 expectDaily(2, $report(['621'], true)['summary']['uniqueCalls'], 'Во второй очереди ждал 3 секунды');
+
+// Дни недели: 14 декабря 2026 — понедельник. Будущие дни не занижают среднее.
+$period = static function (string $from, string $to, string $now) use ($service, $db, $zone): array {
+    return $service->calculate($db, $from . ' 00:00:00', $to . ' 00:00:00', [], false, AclScope::none(), $zone, new DateTimeImmutable($now, $zone));
+};
+$week = $period('2026-12-14', '2026-12-28', '2026-12-31 12:00:00');
+expectDaily([2, 2, 2, 2, 2, 2, 2], $week['weekdays']['days'], 'Две полные недели');
+foreach (['received', 'accepted', 'transferred', 'lost'] as $metric) {
+    expectDaily($week['summary'][$metric], array_sum($week['weekdays'][$metric]), 'Дни недели и итог: ' . $metric);
+}
+$averages = DailyQueueResults::weekdayAverages($week['weekdays']);
+expectDaily(round($week['weekdays']['received'][0] / 2, 1), $averages['received'][0], 'Среднее за понедельник');
+expectDaily(0.0, $averages['received'][6], 'Воскресенье без звонков — ноль');
+$current = $period('2026-12-01', '2027-01-01', '2026-12-15 09:00:00')['weekdays'];
+expectDaily([2, 3, 2, 2, 2, 2, 2], $current['days'], 'Текущий месяц — только наступившие дни');
+$two = $period('2026-12-14', '2026-12-16', '2026-12-31 12:00:00')['weekdays'];
+expectDaily([1, 1, 0, 0, 0, 0, 0], $two['days'], 'Два дня');
+expectDaily(null, DailyQueueResults::weekdayAverages($two)['received'][2], 'Дня нет в периоде');
 
 // Журнал показателя строится по той же выборке, что и сводка.
 $calls = static function (string $metric, array $queues = [], bool $short = false, ?AclScope $acl = null) use ($service, $db, $day, $next, $zone): array {

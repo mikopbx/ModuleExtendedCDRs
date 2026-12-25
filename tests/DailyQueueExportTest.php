@@ -1,6 +1,7 @@
 <?php
 
 require dirname(__DIR__) . '/vendor/autoload.php';
+require_once dirname(__DIR__) . '/Lib/DailyQueueResults.php';
 require_once dirname(__DIR__) . '/Lib/DailyQueueExport.php';
 
 use Modules\ModuleExtendedCDRs\Lib\DailyQueueExport;
@@ -27,12 +28,15 @@ foreach ([9 => [4, 3, 0, 1], 10 => [7, 5, 1, 1], 15 => [2, 1, 0, 1], 23 => [1, 1
 $report = [
     'summary' => ['received' => 14, 'uniqueCalls' => 13, 'completed' => 9, 'transferred' => 1, 'lost' => 3, 'accepted' => 10, 'avgWait' => 3.2, 'avgAbandonWait' => null, 'avgTalk' => 1016.57],
     'hourly' => compact('received', 'accepted', 'transferred', 'lost'),
+    'weekdays' => ['days' => [2, 2, 1, 1, 0, 1, 1], 'received' => [5, 4, 2, 2, 0, 1, 0], 'accepted' => [4, 3, 1, 1, 0, 1, 0], 'transferred' => [1, 0, 0, 0, 0, 0, 0], 'lost' => [1, 1, 1, 0, 0, 0, 0]],
 ];
 $export = new DailyQueueExport($translate, 'Итоги по очередям', '18/12/2026 - 24/12/2026', ['Sales <office>, Пустая очередь']);
 
 $pdf = $export->summaryPdf($report, $dir);
 file_put_contents("$dir/summary.pdf", $pdf);
 expectExport('%PDF', substr($pdf, 0, 4), 'PDF сводки');
+$report['weekdays']['days'] = [1, 0, 0, 0, 0, 0, 0];
+expectExport(true, strlen($export->summaryPdf($report, $dir)) < strlen($pdf), 'За один день дней недели в PDF нет');
 
 $call = static fn (int $i, string $from, string $outcome): array => [0 => '24-12-2026 10:00:0' . $i, 1 => $from, 2 => '201', 3 => '00:18', 'waitTime' => '00:05', 'line' => 'Мегафон', 'did' => '', 'outcome' => $outcome];
 $rows = [$call(1, '74950000000', 'completed'), $call(2, '=1+1', 'lost'), $call(3, '<b>7</b>', 'transferred')];

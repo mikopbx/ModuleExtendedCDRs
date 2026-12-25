@@ -46,58 +46,91 @@ final class DailyQueueExport
         $rows = '';
         foreach (self::SUMMARY as $metric) {
             $rows .= '<tr><td>' . $this->escape($this->label($metric)) . '</td><td align="right">'
-                . $this->number($report['summary'][$metric], strpos($metric, 'avg') === 0) . '</td></tr>';
+                . $this->number($report['summary'][$metric], strpos($metric, 'avg') === 0 ? 2 : 0) . '</td></tr>';
         }
         $pdf->WriteHTML('<table class="grid" width="60%">' . $rows . '</table>');
+        $hours = array_map(static fn (int $hour): string => sprintf('%02d:00', $hour), range(0, 23));
+        $this->writeChart($pdf, 'hourly', $report['hourly'], array_intersect_key($hours, array_flip([0, 6, 12, 18, 23])), 24);
+        $severalDays = array_sum($report['weekdays']['days']) > 1;
+        $averages = DailyQueueResults::weekdayAverages($report['weekdays']);
+        if ($severalDays) {
+            $this->writeChart($pdf, 'weekday', $averages, explode(',', $this->label('weekdaysShort')), 7);
+        }
+        $pdf->WriteHTML('<pagebreak />' . $this->seriesTable('hour', $hours, $report['hourly'], 0));
+        if ($severalDays) {
+            $pdf->WriteHTML('<h3>' . $this->escape($this->label('weekday')) . '</h3>' . $this->seriesTable('weekdayColumn', explode(',', $this->label('weekdays')), $averages, 1));
+        }
+        return $pdf->Output('', 'S');
+    }
+
+    private function writeChart(Mpdf $pdf, string $name, array $series, array $axis, int $count): void
+    {
         // Картинка из переменной: встроенный тег svg оставляет временный файл.
-        $pdf->imageVars['chart'] = $this->svgChart($report['hourly']);
-        $pdf->WriteHTML('<h3>' . $this->escape($this->label('hourly')) . '</h3><img src="var:chart" width="180mm" />' . $this->pdfLegend());
-        $head = '<th align="left">' . $this->escape($this->label('hour')) . '</th>';
+        $pdf->imageVars[$name] = $this->svgChart($series, $axis, $count);
+        $pdf->WriteHTML('<h3>' . $this->escape($this->label($name)) . '</h3><img src="var:' . $name . '" width="180mm" />' . $this->pdfLegend());
+    }
+
+    private function seriesTable(string $column, array $names, array $series, int $decimals): string
+    {
+        $head = '<th align="left">' . $this->escape($this->label($column)) . '</th>';
         foreach (array_keys(self::SERIES) as $metric) {
             $head .= '<th align="right">' . $this->escape($this->label($metric)) . '</th>';
         }
         $rows = '';
-        for ($hour = 0; $hour < 24; ++$hour) {
-            $rows .= sprintf('<tr><td>%02d:00</td>', $hour);
+        foreach ($names as $index => $name) {
+            $rows .= '<tr><td>' . $this->escape($name) . '</td>';
             foreach (array_keys(self::SERIES) as $metric) {
-                $rows .= '<td align="right">' . $this->number($report['hourly'][$metric][$hour], false) . '</td>';
+                $rows .= '<td align="right">' . $this->number($series[$metric][$index], $decimals) . '</td>';
             }
             $rows .= '</tr>';
         }
-        $pdf->WriteHTML('<pagebreak /><table class="grid" width="100%"><thead><tr>' . $head . '</tr></thead><tbody>' . $rows . '</tbody></table>');
-        return $pdf->Output('', 'S');
+        return '<table class="grid" width="100%"><thead><tr>' . $head . '</tr></thead><tbody>' . $rows . '</tbody></table>';
     }
 
-    private function svgChart(array $hourly): string
+    /**
+     * @param array<string,array<int,float|int|null>> $series null — дня нет в периоде.
+     * @param array<int,string>                       $axis   Подписи по номеру деления.
+     */
+    private function svgChart(array $series, array $axis, int $count): string
     {
         $width = 720;
         $height = 230;
         [$left, $top, $bottom] = [44, 10, 24];
         $plotWidth = $width - $left;
         $plotHeight = $height - $top - $bottom;
-        $max = max(1, max(array_map('max', array_intersect_key($hourly, self::SERIES))));
-        $x = static fn (float $hour): float => round($left + $plotWidth * $hour / 24, 1);
-        $y = static fn (int $value): float => round($top + $plotHeight * (1 - $value / $max), 1);
+        $max = max(array_map('max', array_intersect_key($series, self::SERIES))) ?: 1;
+        $x = static fn (float $slot): float => round($left + $plotWidth * $slot / $count, 1);
+        $y = static fn (float $value): float => round($top + $plotHeight * (1 - $value / $max), 1);
         $text = 'font-family="dejavusanscondensed" font-size="11" fill="#555555"';
         $svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$width\" height=\"$height\" viewBox=\"0 0 $width $height\">"
             . "<line x1=\"$left\" y1=\"{$y(0)}\" x2=\"$width\" y2=\"{$y(0)}\" stroke=\"#999999\" stroke-width=\"1\"/>"
-            . '<text x="' . ($left - 6) . '" y="' . ($top + 8) . "\" text-anchor=\"end\" $text>$max</text>"
+            . '<text x="' . ($left - 6) . '" y="' . ($top + 8) . "\" text-anchor=\"end\" $text>" . $this->number($max, is_float($max) ? 1 : 0) . '</text>'
             . '<text x="' . ($left - 6) . "\" y=\"{$y(0)}\" text-anchor=\"end\" $text>0</text>";
-        foreach ($hourly['received'] as $hour => $value) {
+        foreach ($series['received'] as $slot => $value) {
             if ($value > 0) {
-                $svg .= '<rect x="' . $x($hour + 0.15) . "\" y=\"{$y($value)}\" width=\"" . round($plotWidth / 24 * 0.7, 1)
+                $svg .= '<rect x="' . $x($slot + 0.15) . "\" y=\"{$y($value)}\" width=\"" . round($plotWidth / $count * 0.7, 1)
                     . '" height="' . round($y(0) - $y($value), 1) . '" fill="' . self::SERIES['received'] . '"/>';
             }
         }
         foreach (['lost' => 5, 'transferred' => 3.5, 'accepted' => 2] as $metric => $stroke) {
-            $points = [];
-            foreach ($hourly[$metric] as $hour => $value) {
-                $points[] = $x($hour + 0.5) . ',' . $y($value);
+            // На отсутствующем дне линия прерывается, одиночный день — точка.
+            $parts = [[]];
+            foreach ($series[$metric] as $slot => $value) {
+                if ($value === null) {
+                    $parts[] = [];
+                } else {
+                    $parts[count($parts) - 1][] = [$x($slot + 0.5), $y($value)];
+                }
             }
-            $svg .= '<polyline fill="none" stroke="' . self::SERIES[$metric] . "\" stroke-width=\"$stroke\" points=\"" . implode(' ', $points) . '"/>';
+            foreach (array_filter($parts) as $points) {
+                $svg .= count($points) === 1
+                    ? "<circle cx=\"{$points[0][0]}\" cy=\"{$points[0][1]}\" r=\"" . ($stroke / 2 + 1) . '" fill="' . self::SERIES[$metric] . '"/>'
+                    : '<polyline fill="none" stroke="' . self::SERIES[$metric] . "\" stroke-width=\"$stroke\" points=\""
+                        . implode(' ', array_map(static fn (array $point): string => implode(',', $point), $points)) . '"/>';
+            }
         }
-        foreach ([0, 6, 12, 18, 23] as $hour) {
-            $svg .= '<text x="' . $x($hour + 0.5) . '" y="' . ($height - 6) . sprintf("\" text-anchor=\"middle\" $text>%02d:00</text>", $hour);
+        foreach ($axis as $slot => $name) {
+            $svg .= '<text x="' . $x($slot + 0.5) . '" y="' . ($height - 6) . "\" text-anchor=\"middle\" $text>" . $this->escape($name) . '</text>';
         }
         return $svg . '</svg>';
     }
@@ -172,9 +205,9 @@ final class DailyQueueExport
         return $pdf;
     }
 
-    private function number($value, bool $average): string
+    private function number($value, int $decimals): string
     {
-        return $value === null ? '—' : number_format((float)$value, $average ? 2 : 0, $this->decimal, "\u{00A0}");
+        return $value === null ? '—' : number_format((float)$value, $decimals, $this->decimal, "\u{00A0}");
     }
 
     private function sheetName(string $name): string

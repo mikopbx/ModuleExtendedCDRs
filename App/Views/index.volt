@@ -372,10 +372,12 @@
        }
        .daily-queue-axis { position: relative; height: 1.4em; margin-top: 6px; }
        .daily-queue-axis span { position: absolute; }
-       .daily-queue-axis span:nth-child(2) { left: 27.08%; transform: translateX(-50%); }
-       .daily-queue-axis span:nth-child(3) { left: 52.08%; transform: translateX(-50%); }
-       .daily-queue-axis span:nth-child(4) { left: 77.08%; transform: translateX(-50%); }
-       .daily-queue-axis span:last-child { right: 0; }
+       .daily-queue-axis span { transform: translateX(-50%); white-space: nowrap; }
+       .daily-queue-mode {
+         border: 0; background: transparent; padding: 0 0 2px; margin-right: 16px; font: inherit; color: #1e70bf; cursor: pointer;
+       }
+       .daily-queue-mode[aria-pressed="true"] { color: inherit; cursor: default; border-bottom: 2px solid #257de0; }
+       .daily-queue-single-mode .daily-queue-mode { border-bottom-color: transparent; }
        .daily-queue-axis, .daily-queue-scale, #dailyQueueTimeZone { font-size: .9em; color: var(--dq-muted); }
        .daily-queue-table-scroll { overflow-x: auto; }
        .daily-queue-table-scroll table { white-space: nowrap; }
@@ -418,9 +420,12 @@
            </table>
          </div>
          <div class="ten wide column">
-           <h3 class="ui header" id="dailyQueueChartHeading">{{ t._('repModuleExtendedCDRs_DailyQueueResults_Hourly') }}</h3>
+           <h3 class="ui header" id="dailyQueueChartHeading">
+             <button type="button" class="daily-queue-mode" data-chart-mode="hours" aria-pressed="true">{{ t._('repModuleExtendedCDRs_DailyQueueResults_Hourly') }}</button>
+             <button type="button" class="daily-queue-mode" data-chart-mode="weekdays" aria-pressed="false">{{ t._('repModuleExtendedCDRs_DailyQueueResults_Weekday') }}</button>
+           </h3>
            {% set queueSeries = ['received': 'Received', 'accepted': 'Accepted', 'transferred': 'Transferred', 'lost': 'Lost'] %}
-           <figure id="dailyQueueHourlyChart" aria-labelledby="dailyQueueChartHeading" aria-describedby="dailyQueueTimeZone">
+           <figure id="dailyQueueHourlyChart" aria-describedby="dailyQueueTimeZone">
              <figcaption id="dailyQueueTimeZone"></figcaption>
              <div class="daily-queue-values" id="dailyQueueHourValue" aria-hidden="true"></div>
              <ul class="daily-queue-legend">
@@ -448,15 +453,15 @@
                      <path class="daily-queue-line daily-queue-line-accepted" data-series="accepted"></path>
                    </svg>
                  </div>
-                 <div class="daily-queue-axis" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>23:00</span></div>
+                 <div class="daily-queue-axis" id="dailyQueueAxis" aria-hidden="true"></div>
                </div>
              </div>
            </figure>
            <details>
              <summary id="dailyQueueHourTableLabel">{{ t._('repModuleExtendedCDRs_DailyQueueResults_HourlyTable') }}</summary>
              <div class="daily-queue-table-scroll" tabindex="0" role="region" aria-labelledby="dailyQueueHourTableLabel">
-               <table class="ui very compact unstackable table" aria-labelledby="dailyQueueChartHeading">
-                 <thead><tr id="dailyQueueHourTableHead"><th scope="col">{{ t._('repModuleExtendedCDRs_DailyQueueResults_Hour') }}</th></tr></thead>
+               <table class="ui very compact unstackable table" aria-labelledby="dailyQueueHourTableLabel">
+                 <thead><tr id="dailyQueueHourTableHead"><th scope="col" id="dailyQueueHourTableColumn">{{ t._('repModuleExtendedCDRs_DailyQueueResults_Hour') }}</th></tr></thead>
                  <tbody id="dailyQueueHourTable">
                    {% for metric, label in queueSeries %}
                    <tr data-series="{{ metric }}"><th scope="row">{{ t._('repModuleExtendedCDRs_DailyQueueResults_' ~ label) }}</th></tr>
