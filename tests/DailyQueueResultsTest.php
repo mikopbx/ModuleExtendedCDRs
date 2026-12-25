@@ -47,7 +47,7 @@ $insert = $db->prepare('INSERT INTO cdr_general (linkedid,start,endtime,answer,d
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)');
 $leg = static function (string $id, string $start, string $end, string $channel, string $answer = '', string $status = '', string $account = '101', string $type = '2', string $transfer = '0') use ($insert): void {
     $app = stripos($channel, 'Queue:') === 0 || stripos($channel, 'App:') === 0;
-    $insert->execute([$id, $start, $end, $answer, $channel, $app ? '1' : '0', $type, $status, '', $transfer, '0', '70000000000', $account]);
+    $insert->execute([$id, $start, $end, $answer, $channel, $app ? '1' : '0', $type, $status, $app || $answer === '' ? 'NOANSWER' : 'ANSWERED', $transfer, '0', '70000000000', $account]);
 };
 $day = '2026-12-14 ';
 $next = '2026-12-15 ';
@@ -170,12 +170,17 @@ $db->exec("UPDATE cdr_general SET src_chan='Local/74950000000@internal-0001;1', 
 expectDaily($before + 1, $report(['-'])['summary']['received'], 'Входящий с DID учитывается');
 // Журнал мобильной АТС оператора: исходящий сотрудника помечен входящим, но DID у него нет.
 $leg('mobileOut', $day.'18:20:00', $day.'18:21:00', 'PJSIP/mts-2', $day.'18:20:05');
+$leg('mobileMissed', $day.'18:25:00', $day.'18:25:20', 'PJSIP/mts-4', $day.'18:25:20');
+$db->exec("UPDATE cdr_general SET disposition='NOANSWER' WHERE linkedid='mobileMissed'");
+$leg('mobileShort', $day.'18:27:00', $day.'18:28:00', 'PJSIP/telfin-1', $day.'18:27:05');
 $leg('mobileIn', $day.'18:30:00', $day.'18:31:00', 'PJSIP/mts-3', $day.'18:30:05');
 $leg('trunkNoDid', $day.'18:40:00', $day.'18:41:00', 'PJSIP/101-9', $day.'18:40:05');
 $db->exec("UPDATE cdr_general SET src_chan='PJSIP/mts-1', from_account='fs-mts' WHERE linkedid LIKE 'mobile%'");
-$db->exec("UPDATE cdr_general SET did='74950000001' WHERE linkedid='mobileIn'");
+$db->exec("UPDATE cdr_general SET did='74950000001' WHERE linkedid IN ('mobileIn','mobileMissed','mobileShort')");
+$db->exec("UPDATE cdr_general SET src_num='501' WHERE linkedid='mobileShort'");
 $db->exec("UPDATE cdr_general SET src_chan='PJSIP/SIP-TRUNK-1-0001', from_account='' WHERE linkedid='trunkNoDid'");
-expectDaily($before + 3, $report(['-'])['summary']['received'], 'Входящий мобильной АТС и линии без DID — да, исходящий — нет');
+expectDaily($before + 4, $report(['-'])['summary']['received'], 'Входящий мобильной АТС и линии без DID — да, исходящие, в том числе с DID, — нет');
+expectDaily(['lost'], array_column($service->calls($db, 'uniqueCalls', $day.'18:25:00', $day.'18:26:00', ['-'], false, AclScope::none(), $zone)['calls'], 'outcome'), 'Время ответа без ANSWERED — потерянный');
 
 // Статус выхода из очереди не отменяет ответ оператора.
 $leg('answeredTimeout', $day.'19:00:00', $day.'19:00:30', 'Queue:608', $day.'19:00:05', 'TIMEOUT');
@@ -209,9 +214,16 @@ $leg('twoAnswered', $day.'21:10:00', $day.'21:10:20', 'Queue:620', '', 'TIMEOUT'
 $leg('twoAnswered', $day.'21:10:20', $day.'21:10:50', 'Queue:621', $day.'21:10:25');
 $leg('transferLost', $day.'21:20:00', $day.'21:20:30', 'Queue:620', $day.'21:20:05');
 $leg('transferLost', $day.'21:20:30', $day.'21:20:50', 'Queue:621');
+// Сотрудник ответил и перевёл в очередь, где клиент не дождался.
+$leg('directThenQueue', $day.'21:30:00', $day.'21:30:20', 'PJSIP/233-1', $day.'21:30:04');
+$leg('directThenQueue', $day.'21:30:20', $day.'21:30:20', 'Queue:622');
+$leg('directThenQueue', $day.'21:30:21', $day.'21:37:00', 'PJSIP/236-1');
 $pick = static function (array $summary): array {
     return [$summary['received'], $summary['uniqueCalls'], $summary['completed'], $summary['transferred'], $summary['lost'], $summary['accepted']];
 };
+$through = $service->calculate($db, $day.'21:30:00', $day.'21:31:00', [], false, AclScope::none(), $zone)['summary'];
+expectDaily([1, 1, 0, 1, 0, 1, 16.0, null], array_merge($pick($through), [$through['avgTalk'], $through['avgAbandonWait']]), 'Ответил сотрудник до очереди: принят и переведён');
+expectDaily([1, 1, 0, 0, 1, 0], $pick($report(['622'])['summary']), 'Для самой очереди — потерянный');
 expectDaily([6, 3, 0, 2, 1, 2], $pick($report(['620', '621'])['summary']), 'Обе очереди');
 expectDaily([3, 3, 0, 2, 1, 1], $pick($report(['620'])['summary']), 'Первая очередь: дальше ответили только на один из неотвеченных');
 expectDaily([3, 3, 1, 0, 2, 1], $pick($report(['621'])['summary']), 'Вторая очередь');

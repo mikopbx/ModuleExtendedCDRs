@@ -206,7 +206,7 @@ final class DailyQueueResults
         )
         SELECT r.id, r.linkedid, r.start, r.endtime, r.answer, r.dst_chan, r.is_app,
                r.typeCall, r.dialstatus, r.disposition, r.transfer, r.a_transfer, r.src_chan, r.src_call_id,
-               r.did, r.from_account
+               r.did, r.from_account, r.src_num
         FROM candidates AS c INNER JOIN cdr_general AS r ON r.linkedid = c.linkedid
         ORDER BY c.linkedid, r.start, r.id";
         $rows = $db->prepare($sql);
@@ -217,7 +217,9 @@ final class DailyQueueResults
         do {
             $row = $rows->fetch(PDO::FETCH_ASSOC);
             if ($route && (!$row || $route[0]['linkedid'] !== $row['linkedid'])) {
-                $call = self::countedCall(self::routeFacts($route, $zone), $from, $to, $queues);
+                // Разговор до очереди относится к звонку в целом, а не к отдельной очереди.
+                $earlierTalk = $queues ? null : self::talkBeforeQueue($route, $zone);
+                $call = self::countedCall(self::routeFacts($route, $zone), $from, $to, $queues, $earlierTalk);
                 if ($call !== null && !($excludeShort && $call['outcome'] === 'lost' && $call['waited'] !== null && $call['waited'] < 5)) {
                     yield $route[0]['linkedid'] => $call;
                 }
@@ -228,7 +230,7 @@ final class DailyQueueResults
     }
 
     /** Входы звонка, попавшие в отбор, и один исход на весь звонок. */
-    private static function countedCall(array $routeFacts, string $from, string $to, array $queues): ?array
+    private static function countedCall(array $routeFacts, string $from, string $to, array $queues, ?float $earlierTalk): ?array
     {
         $facts = [];
         $last = null;
@@ -244,7 +246,10 @@ final class DailyQueueResults
             return null;
         }
         $accepted = in_array(true, array_column($facts, 'accepted'), true);
-        if ($accepted) {
+        if ($earlierTalk !== null) {
+            $accepted = true;
+            $outcome = 'transferred';
+        } elseif ($accepted) {
             $outcome = in_array('transferred', array_column($facts, 'outcome'), true) ? 'transferred' : 'completed';
         } else {
             // В отобранных очередях не ответили: смотрим, ответили ли на звонок дальше по маршруту.
@@ -254,7 +259,22 @@ final class DailyQueueResults
             $outcome = $answeredLater ? 'transferred' : 'lost';
         }
         $waits = array_filter(array_column($facts, 'waited'), 'is_float');
-        return ['facts' => $facts, 'accepted' => $accepted, 'outcome' => $outcome, 'waited' => $waits ? array_sum($waits) : null];
+        return ['facts' => $facts, 'accepted' => $accepted, 'outcome' => $outcome, 'waited' => $waits ? array_sum($waits) : null, 'earlierTalk' => $earlierTalk];
+    }
+
+    /** Длительность разговора с сотрудником, который принял звонок и перевёл его в очередь. */
+    private static function talkBeforeQueue(array $route, DateTimeZone $zone): ?float
+    {
+        $talk = null;
+        foreach ($route as $leg) {
+            if (stripos((string)$leg['dst_chan'], 'Queue:') === 0) {
+                return $talk;
+            }
+            if ($talk === null && self::isAnsweredByAgent($leg)) {
+                $talk = self::duration((string)$leg['answer'], (string)$leg['endtime'], $zone) ?? 0.0;
+            }
+        }
+        return null; // Очереди в маршруте не было.
     }
 
     /** Длительности звонка, входящие в среднее. @return float[] */
@@ -267,7 +287,7 @@ final class DailyQueueResults
         if ($metric === 'avgAbandonWait') {
             return $call['outcome'] === 'lost' && $waits ? [array_sum($waits)] : [];
         }
-        return array_filter(array_column($call['facts'], 'avgTalk'), 'is_float');
+        return array_filter(array_merge([$call['earlierTalk']], array_column($call['facts'], 'avgTalk')), 'is_float');
     }
 
     /** Повторяем только известные формы ModuleUsersUI; незнакомое условие не расширяет доступ. */
@@ -318,17 +338,31 @@ final class DailyQueueResults
     }
 
     /**
-     * Клиент позвонил снаружи: звонок пришёл с DID или с линии этой АТС.
+     * Клиент позвонил снаружи: звонок пришёл с линии этой АТС или на её номер (DID).
      *
-     * Одного typeCall мало. HistoryParser помечает входящими и автообзвон с обратными звонками
-     * (Local-канал), и исходящие с мобильных АТС операторов: их номеров нет среди внутренних.
+     * Одного typeCall мало. HistoryParser помечает входящими автообзвон и обратные звонки
+     * (Local-канал) и исходящие, загруженные с внешних АТС: их номеров нет среди внутренних.
+     * У части загруженных исходящих заполнен и DID, но звонит короткий номер сотрудника.
      */
     private static function isIncoming(array $first): bool
     {
-        return in_array((string)$first['typeCall'], ['2', '3'], true)
-            && ((string)$first['did'] !== ''
-                || preg_match('/^(SIP|IAX)-/i', (string)$first['from_account']) === 1
-                || preg_match('~^(PJSIP|SIP|IAX2)/(SIP|IAX)-~i', (string)$first['src_chan']) === 1);
+        if (!in_array((string)$first['typeCall'], ['2', '3'], true)) {
+            return false;
+        }
+        if (preg_match('/^(SIP|IAX)-/i', (string)$first['from_account']) === 1
+            || preg_match('~^(PJSIP|SIP|IAX2)/(SIP|IAX)-~i', (string)$first['src_chan']) === 1) {
+            return true;
+        }
+        return (string)$first['did'] !== '' && preg_match('/^\d{1,6}$/D', (string)$first['src_num']) !== 1;
+    }
+
+    /**
+     * Ответил сотрудник. Времени ответа мало: загруженные с внешних АТС звонки содержат его
+     * и без ответа, поэтому, как и журнал, смотрим на disposition.
+     */
+    private static function isAnsweredByAgent(array $leg): bool
+    {
+        return (string)$leg['is_app'] !== '1' && (string)$leg['answer'] !== '' && strtoupper((string)$leg['disposition']) === 'ANSWERED';
     }
 
     private static function queueFact(array $route, int $i, string $queue, DateTimeZone $zone): array
@@ -407,7 +441,7 @@ final class DailyQueueResults
             if (stripos((string)$leg['dst_chan'], 'Queue:') === 0 || ($exit !== '' && $leg['start'] >= $exit)) {
                 return null;
             }
-            if ((string)$leg['is_app'] !== '1' && (string)$leg['answer'] !== '') {
+            if (self::isAnsweredByAgent($leg)) {
                 return $j;
             }
         }
@@ -419,7 +453,7 @@ final class DailyQueueResults
     {
         foreach ($route as $j => $leg) {
             if ($j > $i && (stripos((string)$leg['dst_chan'], 'Queue:') === 0
-                || ((string)$leg['is_app'] !== '1' && (string)$leg['answer'] !== ''))) {
+                || self::isAnsweredByAgent($leg))) {
                 return true;
             }
         }
@@ -444,7 +478,7 @@ final class DailyQueueResults
             if (stripos((string)$leg['dst_chan'], 'Queue:') === 0 || $leg['start'] > $queue['answer']) {
                 break;
             }
-            if ((string)$leg['is_app'] === '1' || $leg['src_chan'] !== $sourceChannel || $leg['src_call_id'] !== $sourceCallId
+            if (!self::isAnsweredByAgent($leg) || $leg['src_chan'] !== $sourceChannel || $leg['src_call_id'] !== $sourceCallId
                 || (string)$leg['transfer'] === '1' || (string)$leg['a_transfer'] === '1'
                 || $leg['endtime'] <= $queue['answer'] || stripos((string)$leg['dst_chan'], 'PJSIP/') !== 0) {
                 continue;
@@ -475,7 +509,7 @@ final class DailyQueueResults
             $end = max($end, (string)$leg['endtime']);
             // Время ответа приложения (IVR, MOH и т. п.) не является ответом сотрудника.
             // Core может записать ответ на доли секунды раньше начала плеча: это всё равно ответ.
-            if ((string)$leg['is_app'] !== '1' && (string)$leg['answer'] !== ''
+            if (self::isAnsweredByAgent($leg)
                 && ($answerIndex === null || $leg['answer'] < $route[$answerIndex]['answer'])) {
                 $answerIndex = $i;
             }
