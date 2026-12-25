@@ -1,6 +1,7 @@
 <?php
 
 require dirname(__DIR__) . '/Lib/AclScope.php';
+require dirname(__DIR__) . '/Lib/CallDirection.php';
 require dirname(__DIR__) . '/Lib/DailyQueueResults.php';
 
 use Modules\ModuleExtendedCDRs\Lib\AclScope;
@@ -176,8 +177,9 @@ $leg('mobileShort', $day.'18:27:00', $day.'18:28:00', 'PJSIP/telfin-1', $day.'18
 $leg('mobileIn', $day.'18:30:00', $day.'18:31:00', 'PJSIP/mts-3', $day.'18:30:05');
 $leg('trunkNoDid', $day.'18:40:00', $day.'18:41:00', 'PJSIP/101-9', $day.'18:40:05');
 $db->exec("UPDATE cdr_general SET src_chan='PJSIP/mts-1', from_account='fs-mts' WHERE linkedid LIKE 'mobile%'");
+$db->exec("UPDATE cdr_general SET src_chan='PJSIP/mts_1-1' WHERE linkedid='mobileOut'");
 $db->exec("UPDATE cdr_general SET did='74950000001' WHERE linkedid IN ('mobileIn','mobileMissed','mobileShort')");
-$db->exec("UPDATE cdr_general SET src_num='501' WHERE linkedid='mobileShort'");
+$db->exec("UPDATE cdr_general SET src_num='501', src_chan='PJSIP/telfin-501-1', from_account='fs-telfin' WHERE linkedid='mobileShort'");
 $db->exec("UPDATE cdr_general SET src_chan='PJSIP/SIP-TRUNK-1-0001', from_account='' WHERE linkedid='trunkNoDid'");
 expectDaily($before + 4, $report(['-'])['summary']['received'], 'Входящий мобильной АТС и линии без DID — да, исходящие, в том числе с DID, — нет');
 expectDaily(['lost'], array_column($service->calls($db, 'uniqueCalls', $day.'18:25:00', $day.'18:26:00', ['-'], false, AclScope::none(), $zone)['calls'], 'outcome'), 'Время ответа без ANSWERED — потерянный');

@@ -1,6 +1,7 @@
 <?php
 
 require dirname(__DIR__) . '/vendor/autoload.php';
+require_once dirname(__DIR__) . '/Lib/CallDirection.php';
 require_once dirname(__DIR__) . '/Lib/DailyQueueResults.php';
 require_once dirname(__DIR__) . '/Lib/DailyQueueExport.php';
 

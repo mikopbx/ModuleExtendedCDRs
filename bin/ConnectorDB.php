@@ -31,6 +31,8 @@ use Modules\ModuleExtendedCDRs\Lib\CdrQueryBuilder;
 use Modules\ModuleExtendedCDRs\Lib\CheckpointPolicy;
 use Modules\ModuleExtendedCDRs\Lib\BatchPersistenceResult;
 use Modules\ModuleExtendedCDRs\Lib\AtomicBatch;
+use Modules\ModuleExtendedCDRs\Lib\CallDirection;
+use Modules\ModuleExtendedCDRs\Lib\CallTypeUpgrade;
 use Modules\ModuleExtendedCDRs\Lib\DailyStatsCache;
 use Modules\ModuleExtendedCDRs\Lib\QuarantineActivation;
 use Modules\ModuleExtendedCDRs\Lib\QuarantinePolicy;
@@ -69,6 +71,14 @@ class ConnectorDB extends WorkerBase
     private bool $catchUpMode = false;
     /** One-time backfill of core_cdr_id for history loaded before that column existed. */
     private bool $backfillComplete = false;
+    private const CALL_TYPE_UPGRADE_SECONDS = 3;
+    private ?\Generator $callTypeUpgrade = null;
+    private bool $callTypeUpgradeDone = false;
+    private const CALL_TYPE_UPGRADE_RETRY = [60, 300, 900];
+    private int $callTypeUpgradeFailures = 0;
+    private int $callTypeUpgradeRetryAt = 0;
+    /** @var array<string,true> Сотрудники внешних АТС, чьи прежние звонки уже проверены. */
+    private array $knownEmployees = [];
     /** Monotonic id cursor so each row is scanned once overall (persisted across restarts). */
     private int $backfillCursor = 0;
     private bool $backfillCursorLoaded = false;
@@ -148,6 +158,7 @@ class ConnectorDB extends WorkerBase
                 $this->syncCdrData(true);
                 $this->pruneOversizedLinkedIds();
                 $this->backfillCoreCdrIds();
+                $this->upgradeCallTypes();
             }catch (Throwable $exception){
                 $this->logger->writeError(
                     "Throwable:" . $exception->getMessage()
@@ -574,6 +585,8 @@ class ConnectorDB extends WorkerBase
         $normalUniqueIds = [];
         $allRowIds = []; // Все id для расчёта offset
 
+        $newEmployees = $this->markCallsBetweenEmployees($cdrData);
+        $retypedLinkedIds = [];
         foreach ($cdrData as $linkedId => $cdr) {
             if (in_array($cdr['typeCall'], [CallHistory::CALL_TYPE_INCOMING, CallHistory::CALL_TYPE_MISSED], true)) {
                 $incomingLinkedIds[] = $linkedId;
@@ -694,6 +707,7 @@ class ConnectorDB extends WorkerBase
                 /** @var CallHistory $dbData */
                 $isNew = !isset($historySource[$row['UNIQUEID']]);
                 $dbData = $historySource[$row['UNIQUEID']] ?? new CallHistory();
+                $oldType = $isNew ? '' : (string)$dbData->typeCall;
 
                 foreach ($row as $key => $value) {
                     if (!array_key_exists($key, $arrKeys)) {
@@ -721,6 +735,13 @@ class ConnectorDB extends WorkerBase
                 $this->mp3TagService->updateTags($dbData);
                 $Mp3TagsTime += microtime(true) - $start;
 
+                if (in_array($oldType, [CallHistory::CALL_TYPE_INCOMING, CallHistory::CALL_TYPE_MISSED], true)
+                    && in_array($dbData->typeCall, [CallHistory::CALL_TYPE_OUTGOING, CallHistory::CALL_TYPE_INNER], true)) {
+                    // Звонок был сохранён входящим: статус и запись отчёта по очередям тоже неверны.
+                    $dbData->stateCall = '';
+                    $retypedLinkedIds[$linkedId] = (string)$linkedId;
+                }
+
                 $start = microtime(true);
                 $this->setBasicCallType($dbData, $isNew);
                 $SetCallTypeTime += microtime(true) - $start;
@@ -740,6 +761,8 @@ class ConnectorDB extends WorkerBase
             $arrKeys,
             $newOversizedLinkedIds,
             $cdrData,
+            $newEmployees,
+            $retypedLinkedIds,
             &$CallQueuesHistorySaveTime,
             &$CallHistorySaveTime,
             &$recallTransferTime
@@ -759,6 +782,7 @@ class ConnectorDB extends WorkerBase
             // Calls of already cached days may arrive late (back-fill, sync lag): drop those
             // days from the statistics cache in the same transaction as the data.
             DailyStatsCache::invalidate($this->di->getShared(CdrDbProvider::SERVICE_NAME), DailyStatsCache::datesOf($rowsToSave));
+            $this->correctStoredCalls($newEmployees, array_values($retypedLinkedIds));
             $CallHistorySaveTime = microtime(true) - $start;
 
             $start = microtime(true);
@@ -802,6 +826,7 @@ class ConnectorDB extends WorkerBase
             return;
         }
 
+        $this->knownEmployees += array_fill_keys(array_keys($newEmployees), true);
         $persistenceResult = $transactionResult['value']['persistence'];
         $insertCount = $persistenceResult['inserted'];
         $updateCount = $persistenceResult['updated'];
@@ -1394,6 +1419,102 @@ class ConnectorDB extends WorkerBase
         } catch (Throwable $e) {
             $this->logger->writeError('daily_call_stats upgrade failed: ' . $e->getMessage());
         }
+    }
+
+    /**
+     * Однократно исправляет направление звонков, сохранённых до появления CallDirection.
+     * На большой истории это около минуты, поэтому за цикл выполняется несколько секунд работы.
+     * @return void
+     */
+    private function upgradeCallTypes(): void
+    {
+        if ($this->callTypeUpgradeDone || time() < $this->callTypeUpgradeRetryAt) {
+            return;
+        }
+        $deadline = microtime(true) + self::CALL_TYPE_UPGRADE_SECONDS;
+        try {
+            if ($this->callTypeUpgrade === null) {
+                $this->callTypeUpgrade = CallTypeUpgrade::steps($this->cdrPdo());
+            }
+            while ($this->callTypeUpgrade->valid()) {
+                $this->callTypeUpgrade->next();
+                if (microtime(true) >= $deadline) {
+                    return;
+                }
+            }
+            $corrected = $this->callTypeUpgrade->getReturn();
+            if ($corrected !== null) {
+                $this->logger->writeInfo("Call types corrected: $corrected calls");
+            }
+        } catch (Throwable $e) {
+            // База могла быть занята отчётом. Повтор безопасен: исправленное пропускается.
+            $delay = self::CALL_TYPE_UPGRADE_RETRY[min($this->callTypeUpgradeFailures++, count(self::CALL_TYPE_UPGRADE_RETRY) - 1)];
+            $this->callTypeUpgradeRetryAt = time() + $delay;
+            $this->callTypeUpgrade = null;
+            $this->logger->writeError("Call type upgrade failed, next attempt in $delay s: " . $e->getMessage());
+            return;
+        }
+        $this->callTypeUpgrade = null;
+        $this->callTypeUpgradeDone = true;
+    }
+
+    /**
+     * Звонок с номера, который сам является сотрудником той же внешней АТС, — внутренний.
+     * @param array $cdrData
+     * @return array<string,array> Первые плечи исходящих тех сотрудников, чьи прежние звонки ещё не проверены.
+     */
+    private function markCallsBetweenEmployees(array &$cdrData): array
+    {
+        $employees = [];
+        foreach ($cdrData as $cdr) {
+            $first = $cdr['rows'][0] ?? null;
+            if ($first !== null && (string)$first['src_num'] !== '' && CallDirection::isImported($first)
+                && CallDirection::detect($first) === CallDirection::OUTGOING) {
+                $employees[$first['from_account'] . '|' . $first['src_num']] = $first;
+            }
+        }
+        foreach ($cdrData as &$cdr) {
+            $first = $cdr['rows'][0] ?? null;
+            if ($first === null || !CallDirection::isImported($first)
+                || !in_array($cdr['typeCall'], [CallHistory::CALL_TYPE_INCOMING, CallHistory::CALL_TYPE_MISSED], true)
+                || CallDirection::detect($first) !== CallDirection::INCOMING) {
+                continue;
+            }
+            $key = $first['from_account'] . '|' . $first['src_num'];
+            if (isset($employees[$key]) || isset($this->knownEmployees[$key])
+                || CallTypeUpgrade::isCallFromEmployee($this->cdrPdo(), $first)) {
+                $cdr['typeCall'] = CallHistory::CALL_TYPE_INNER;
+            }
+        }
+        unset($cdr);
+        return array_diff_key($employees, $this->knownEmployees);
+    }
+
+    /**
+     * Исправляет сохранённые ранее звонки, направление которых стало известно из текущей пачки.
+     * Выполняется в транзакции пачки.
+     * @param array<string,array> $newEmployees
+     * @param string[] $retypedLinkedIds
+     * @return void
+     */
+    private function correctStoredCalls(array $newEmployees, array $retypedLinkedIds): void
+    {
+        $days = [];
+        foreach ($newEmployees as $leg) {
+            $days = array_merge($days, CallTypeUpgrade::correctCallsOfEmployee($this->cdrPdo(), $leg));
+        }
+        DailyStatsCache::invalidate($this->di->getShared(CdrDbProvider::SERVICE_NAME), $days);
+        if (!empty($retypedLinkedIds)) {
+            CallTypeUpgrade::deleteQueueRows($this->cdrPdo(), $retypedLinkedIds);
+        }
+    }
+
+    private function cdrPdo(): \PDO
+    {
+        if (!$this->di->has(CdrDbProvider::SERVICE_NAME)) {
+            $this->di->register(new CdrDbProvider());
+        }
+        return $this->di->getShared(CdrDbProvider::SERVICE_NAME)->getInternalHandler();
     }
 
     /**

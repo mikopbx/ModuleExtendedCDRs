@@ -206,7 +206,7 @@ final class DailyQueueResults
         )
         SELECT r.id, r.linkedid, r.start, r.endtime, r.answer, r.dst_chan, r.is_app,
                r.typeCall, r.dialstatus, r.disposition, r.transfer, r.a_transfer, r.src_chan, r.src_call_id,
-               r.did, r.from_account, r.src_num
+               r.did, r.from_account, r.src_num, r.dst_num
         FROM candidates AS c INNER JOIN cdr_general AS r ON r.linkedid = c.linkedid
         ORDER BY c.linkedid, r.start, r.id";
         $rows = $db->prepare($sql);
@@ -338,22 +338,21 @@ final class DailyQueueResults
     }
 
     /**
-     * Клиент позвонил снаружи: звонок пришёл с линии этой АТС или на её номер (DID).
-     *
-     * Одного typeCall мало. HistoryParser помечает входящими автообзвон и обратные звонки
-     * (Local-канал) и исходящие, загруженные с внешних АТС: их номеров нет среди внутренних.
-     * У части загруженных исходящих заполнен и DID, но звонит короткий номер сотрудника.
+     * Клиент позвонил снаружи: с линии этой АТС, на её номер (DID) или сотруднику внешней АТС.
+     * Исходящие, внутренние и автообзвон отсеивает CallDirection, даже если typeCall ещё не исправлен.
      */
     private static function isIncoming(array $first): bool
     {
         if (!in_array((string)$first['typeCall'], ['2', '3'], true)) {
             return false;
         }
-        if (preg_match('/^(SIP|IAX)-/i', (string)$first['from_account']) === 1
-            || preg_match('~^(PJSIP|SIP|IAX2)/(SIP|IAX)-~i', (string)$first['src_chan']) === 1) {
-            return true;
+        $direction = CallDirection::detect($first);
+        if ($direction !== null) {
+            return $direction === CallDirection::INCOMING;
         }
-        return (string)$first['did'] !== '' && preg_match('/^\d{1,6}$/D', (string)$first['src_num']) !== 1;
+        return preg_match('/^(SIP|IAX)-/i', (string)$first['from_account']) === 1
+            || preg_match('~^(PJSIP|SIP|IAX2)/(SIP|IAX)-~i', (string)$first['src_chan']) === 1
+            || ((string)$first['did'] !== '' && !CallDirection::isShort((string)$first['src_num']));
     }
 
     /**

@@ -205,7 +205,8 @@ class HistoryParser
                     }elseif($srcInner && ($cdr['is_app'] === 1 || $dstInner)){
                         $typeCall = CallHistory::CALL_TYPE_INNER;
                     }else{
-                        $typeCall = CallHistory::CALL_TYPE_INCOMING;
+                        // Not an extension of this PBX: a client, an employee of an external PBX or a dialer.
+                        $typeCall = CallDirection::detect($cdr) ?? CallHistory::CALL_TYPE_INCOMING;
                     }
                     $resultRows[$cdr['linkedid']]['typeCall']   = $typeCall;
                     $resultRows[$cdr['linkedid']]['answered']   = 0;
